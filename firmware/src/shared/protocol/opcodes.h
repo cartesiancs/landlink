@@ -8,7 +8,7 @@
 
 namespace landlink::proto {
 
-inline constexpr uint8_t kProtoVersion = 12;
+inline constexpr uint8_t kProtoVersion = 13;
 
 
 enum class Opcode : uint8_t {
@@ -76,6 +76,8 @@ enum class Opcode : uint8_t {
     FACTORY_RESET_RESULT = 0x51,
     REBOOT = 0x52,
     REBOOT_RESULT = 0x53,
+    POWER_OFF = 0x5b,
+    POWER_OFF_RESULT = 0x5c,
     ADMIN_SEND = 0x54,
     ADMIN_SEND_RESULT = 0x55,
     ADMIN_RECV = 0x56,
@@ -196,6 +198,7 @@ enum class ErrorCode : uint8_t {
     PEER_BUSY = 0x0c,
     WRONG_TARGET = 0x0d,
     MANAGED = 0x0e,
+    USB_POWERED = 0x0f,
     INTERNAL = 0xff,
 };
 

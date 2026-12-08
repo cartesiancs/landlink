@@ -81,6 +81,23 @@ void rx_mode() {
     }
 }
 
+void power_off() {
+    // Chip disabled and its LDO off; hal::sleep holds both LOW through deep
+    // sleep.
+    switch (s_part) {
+    case Part::Gc1109:
+        digitalWrite(pins::kFemGc1109Pa, LOW);
+        break;
+    case Part::Kct8103l:
+        digitalWrite(pins::kFemKct8103Ctx, LOW);
+        break;
+    case Part::Unknown:
+        break;
+    }
+    digitalWrite(pins::kFemEnable, LOW);
+    digitalWrite(pins::kFemPower, LOW);
+}
+
 int8_t radio_power_dbm(int8_t out_dbm) {
     const uint8_t* gain = nullptr;
     int n = 0;
@@ -117,6 +134,7 @@ int8_t radio_power_dbm(int8_t out_dbm) {
 void init() {}
 void tx_mode() {}
 void rx_mode() {}
+void power_off() {}
 int8_t radio_power_dbm(int8_t out_dbm) { return out_dbm; }
 
 #endif

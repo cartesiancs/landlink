@@ -6,6 +6,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "mesh/meshtastic/frame.h"
@@ -89,6 +90,11 @@ bool            s_preset_pending   = false;
 ModemPreset     s_preset_requested = ModemPreset::LONG_FAST;
 uint8_t         s_preset_seq       = 0;
 PresetAppliedFn s_preset_cb        = nullptr;
+
+// Power off: requested from the app_fsm task, carried out on the LoRa TX
+// task (the only one that may drive the radio), then never undone.
+std::atomic<bool> s_sleep_requested{ false };
+std::atomic<bool> s_asleep{ false };
 
 void IRAM_ATTR on_dio1() {
     s_rx_irq_flag = true;
@@ -339,7 +345,29 @@ void request_modem_preset(ModemPreset p, uint8_t seq, PresetAppliedFn on_applied
     portEXIT_CRITICAL(&s_pending_mux);
 }
 
+void request_sleep() {
+    s_sleep_requested.store(true);
+}
+
+bool asleep() {
+    return s_radio_ptr == nullptr || s_asleep.load();
+}
+
 void tx_tick() {
+    if (s_asleep.load()) return;
+    if (s_sleep_requested.load()) {
+        // transmit_sync() runs on this task, so nothing is on the air here.
+        // The flag keeps the RX task off the SPI bus from now on, as during
+        // a re-tune.
+        s_reconfiguring = true;
+        int rc = RADIOLIB_ERR_NONE;
+        // Cold sleep: the configuration is not kept, so it draws the least.
+        if (s_radio_ptr != nullptr) rc = s_radio.sleep(false);
+        fem::power_off();
+        LL_LOG_I(kTag, "radio asleep rc=%d", rc);
+        s_asleep.store(true);
+        return;
+    }
     // Apply pending region / preset changes between MAC ticks.
     // transmit_sync() runs on this task and blocks until the packet is out,
     // so no TX is in flight here. Both changes share one re-tune.

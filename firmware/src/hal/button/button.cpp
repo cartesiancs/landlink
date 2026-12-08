@@ -17,12 +17,20 @@ bool     s_long_fired   = false;
 bool     s_very_fired   = false;
 }
 
-void init() {
+void init(bool ignore_held_press) {
 #if LL_BOARD_BUTTON_PULL_UP
     pinMode(pins::kUserButton, INPUT_PULLUP);
 #else
     pinMode(pins::kUserButton, INPUT_PULLDOWN);
 #endif
+    if (ignore_held_press) {
+        // Count the wake press as already reported: poll() then raises
+        // nothing for it, however long it is held, until it is released.
+        s_last_pressed = true;
+        s_press_start  = millis();
+        s_long_fired   = true;
+        s_very_fired   = true;
+    }
 }
 
 Event poll() {

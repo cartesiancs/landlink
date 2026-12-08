@@ -88,6 +88,14 @@ bool queue_tx(const uint8_t* frame, size_t frame_len);
 // Drain one pending RX frame, if any. Returns false when nothing to report.
 bool poll_rx(uint8_t* out, size_t out_cap, RxReport& report);
 
+// Thread-safe, non-blocking, one way: asks the LoRa TX task to put the radio
+// and its RF front end to sleep on its next tick, ahead of a power off.
+// Nothing touches the radio afterwards; only a restart brings it back.
+void request_sleep();
+
+// True once the radio is asleep (or never came up).
+bool asleep();
+
 // Call at ~1 kHz from the LoRa TX task — services the MAC state machine.
 void tx_tick();
 

@@ -15,6 +15,7 @@
 #include "features/ota/ota.h"
 #include "features/peer_seen/peer_seen.h"
 #include "features/pki_keystore/pki_keystore.h"
+#include "features/power_off/power_off.h"
 #include "features/reboot/reboot.h"
 #include "shared/config/build_info.h"
 #include "shared/config/node_mode.h"
@@ -50,9 +51,11 @@ TaskHandle_t s_telemetry_task = nullptr;
 [[noreturn]] void app_fsm_task(void*) {
     for (;;) {
         app::fsm::tick();
-        // A requested factory reset or reboot runs here and never returns.
+        // A requested factory reset, reboot or power off runs here and never
+        // returns.
         features::factory_reset::run_pending();
         features::reboot::run_pending();
+        features::power_off::run_pending();
         // Remote admin work shares this task (and its 8 KB stack); the queue
         // wait doubles as the loop's 20 ms delay.
         admin::poll(20);

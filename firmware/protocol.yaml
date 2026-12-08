@@ -6,7 +6,7 @@
 
 version: 1
 firmware_name: "landlink"
-proto_version: 12
+proto_version: 13
 
 ble:
   # 128-bit custom UUIDs (8-4-4-4-12). Base encodes "LL-landlink-1" in ASCII
@@ -239,6 +239,22 @@ opcodes:
   # BUSY meanwhile.
   REBOOT:                { code: 0x52, dir: C_TO_F }
   REBOOT_RESULT:         { code: 0x53, dir: F_TO_C }
+
+  # Power off (proto 13+). Turns the device off until someone presses its
+  # button. Boards with a PMU (T-Beam) cut power at the PMU and come back with
+  # the PWR button; the others put the radio, GNSS and switched rails to sleep
+  # and enter ESP32 deep sleep, woken by the user button (a fresh boot either
+  # way). Carries NODE_ID = the device's own node id as a confirm token
+  # (missing or mismatched is BAD_ARG). Refused over the relay (BAD_STATE) and
+  # whenever USB power is present: over USB serial, or with VBUS seen by the
+  # PMU (USB_POWERED). BUSY during OTA or while a reboot, factory reset or
+  # power off is already pending. Answered with POWER_OFF_RESULT on the same
+  # seq, then the device closes the BLE link and powers off ~500 ms later.
+  # Every other command gets BUSY meanwhile. Remote admin over LoRa never
+  # powers a Landlink off (AdminMessage.shutdown_seconds is refused): nobody
+  # could turn a relay back on from afar.
+  POWER_OFF:             { code: 0x5B, dir: C_TO_F }
+  POWER_OFF_RESULT:      { code: 0x5C, dir: F_TO_C }
 
   # Remote admin over LoRa (proto 10+). Meshtastic-compatible: AdminMessage
   # protobufs ride Data.portnum ADMIN_APP (6), PKI-encrypted unicast, so a
@@ -566,4 +582,5 @@ errors:
   PEER_BUSY:             0x0C
   WRONG_TARGET:          0x0D
   MANAGED:               0x0E
+  USB_POWERED:           0x0F   # POWER_OFF refused while USB power is present (proto 13+)
   INTERNAL:              0xFF

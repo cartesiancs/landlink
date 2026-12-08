@@ -9,6 +9,7 @@
 #include "features/mesh_identity/mesh_identity.h"
 #include "features/ota/ota.h"
 #include "features/pki_identity/pki_identity.h"
+#include "features/power_off/power_off.h"
 #include "features/reboot/reboot.h"
 #include "features/reboot/reboot_plan.h"
 #include "features/remote_admin/admin_key_set.h"
@@ -532,7 +533,8 @@ void handle(const HandlerInput& in, ra::RadioGuard& guard, HandlerOutput& out) {
         features::reboot::Request rb;
         rb.remote_admin = true;
         rb.ota_active   = features::ota::active();
-        rb.busy         = features::reboot::pending() || features::factory_reset::pending();
+        rb.busy         = features::reboot::pending() || features::factory_reset::pending() ||
+                          features::power_off::pending();
         if (features::reboot::check_request(rb) != proto::ErrorCode::OK) {
             out.error = rerr::kBadRequest;
             return;
@@ -546,7 +548,8 @@ void handle(const HandlerInput& in, ra::RadioGuard& guard, HandlerOutput& out) {
         features::factory_reset::Request fr;
         fr.remote_admin  = true;
         fr.ota_active    = features::ota::active();
-        fr.reset_pending = features::factory_reset::pending() || features::reboot::pending();
+        fr.reset_pending = features::factory_reset::pending() || features::reboot::pending() ||
+                           features::power_off::pending();
         if (features::factory_reset::check_request(fr) != proto::ErrorCode::OK) {
             out.error = rerr::kBadRequest;
             return;
@@ -555,8 +558,15 @@ void handle(const HandlerInput& in, ra::RadioGuard& guard, HandlerOutput& out) {
         return;
     }
 
+    case v::kShutdownSeconds:
+        // Never from afar: a Landlink powered off over LoRa stays off until
+        // someone reaches its button, so a relay would be lost to the mesh.
+        // Local POWER_OFF (BLE only) is the one way to turn it off.
+        out.error = rerr::kBadRequest;
+        return;
+
     default:
-        // Module config, node DB, files, shutdown, OTA, ham mode, display,
+        // Module config, node DB, files, OTA, ham mode, display,
         // network and Bluetooth sections, ...: not administered remotely.
         out.error = rerr::kBadRequest;
         return;

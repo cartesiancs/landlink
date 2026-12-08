@@ -10,6 +10,8 @@
 #include "features/mesh_identity/mesh_identity.h"
 #include "features/ota/ota.h"
 #include "features/pki_identity/pki_identity.h"
+#include "features/power_off/power_off.h"
+#include "features/power_off/power_off_plan.h"
 #include "features/remote_admin/admin_key_set.h"
 #include "features/remote_admin/admin_keys.h"
 #include "features/reboot/reboot.h"
@@ -30,6 +32,7 @@
 #include "app/services/wmesh_service.h"
 #include "features/wifi_mesh/wifi_mesh.h"
 #endif
+#include "hal/pmu/pmu.h"
 #include "hal/storage/storage.h"
 #include "mesh/channel/registry.h"
 #include "mesh/meshtastic/frame.h"
@@ -242,6 +245,7 @@ bool is_local_setter(Opcode op) {
     case Opcode::CHANNEL_DELETE:
     case Opcode::FACTORY_RESET:
     case Opcode::REBOOT:
+    case Opcode::POWER_OFF:
     case Opcode::REMOTE_SET_CONFIG:
     case Opcode::ADMIN_CFG_SET:
         return true;
@@ -285,10 +289,11 @@ bool handle_cmd(Opcode op, uint8_t seq,
                 const uint8_t* payload, size_t payload_len) {
     landlink::TlvReader r(payload, payload_len);
 
-    // A factory reset is erasing NVS, or a reboot is about to restart the
-    // device: refuse everything so no command writes settings back or starts
-    // work that would be cut.
-    if (features::factory_reset::pending() || features::reboot::pending()) {
+    // A factory reset is erasing NVS, or a reboot or power off is about to
+    // take the device down: refuse everything so no command writes settings
+    // back or starts work that would be cut.
+    if (features::factory_reset::pending() || features::reboot::pending() ||
+        features::power_off::pending()) {
         send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
         return true;
     }
@@ -940,7 +945,8 @@ bool handle_cmd(Opcode op, uint8_t seq,
         req.local_transport = transport::ble::cmd_from_ble() ||
                               transport::serial_link::cmd_from_serial();
         req.ota_active      = features::ota::active();
-        req.reset_pending   = fr::pending() || features::reboot::pending();
+        req.reset_pending   = fr::pending() || features::reboot::pending() ||
+                              features::power_off::pending();
         const auto verdict  = fr::check_request(req);
         if (verdict != landlink::proto::ErrorCode::OK) {
             LL_LOG_W(kTag, "FACTORY_RESET refused err=0x%02x",
@@ -969,7 +975,8 @@ bool handle_cmd(Opcode op, uint8_t seq,
         req.local_transport = transport::ble::cmd_from_ble() ||
                               transport::serial_link::cmd_from_serial();
         req.ota_active      = features::ota::active();
-        req.busy            = rb::pending() || features::factory_reset::pending();
+        req.busy            = rb::pending() || features::factory_reset::pending() ||
+                              features::power_off::pending();
         const auto verdict  = rb::check_request(req);
         if (verdict != landlink::proto::ErrorCode::OK) {
             LL_LOG_W(kTag, "REBOOT refused err=0x%02x",
@@ -978,6 +985,39 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!rb::schedule(seq)) {
+            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+        }
+        return true;
+    }
+
+    // Same gate as REBOOT (physical reach plus the NODE_ID confirm token),
+    // and never while USB power is present: over USB serial, or with VBUS
+    // seen by the PMU. A board without a PMU cannot sense a USB charger, so
+    // there it only refuses a request that came over the cable. Remote admin
+    // has no path here (see power_off_plan.h). The reply and the power off
+    // come from the app_fsm task (features/power_off).
+    case Opcode::POWER_OFF: {
+        namespace po = features::power_off;
+        po::Request req;
+        landlink::Tlv tid;
+        if (r.find(TlvTag::NODE_ID, tid)) {
+            req.node_id_present = po::read_node_id(tid.data, tid.len, req.node_id);
+        }
+        const bool from_serial = transport::serial_link::cmd_from_serial();
+        req.own_node_id     = hal::storage::node_id();
+        req.local_transport = transport::ble::cmd_from_ble() || from_serial;
+        req.usb_powered     = from_serial || hal::pmu::is_vbus_present();
+        req.ota_active      = features::ota::active();
+        req.busy            = po::pending() || features::reboot::pending() ||
+                              features::factory_reset::pending();
+        const auto verdict  = po::check_request(req);
+        if (verdict != landlink::proto::ErrorCode::OK) {
+            LL_LOG_W(kTag, "POWER_OFF refused err=0x%02x",
+                     static_cast<unsigned>(verdict));
+            send_error(seq, static_cast<uint8_t>(verdict));
+            return true;
+        }
+        if (!po::schedule(seq)) {
             send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
         }
         return true;

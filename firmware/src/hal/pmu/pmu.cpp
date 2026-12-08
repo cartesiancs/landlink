@@ -335,4 +335,19 @@ uint8_t charge_state_byte() {
     return b;
 }
 
+void shutdown() {
+    if (!s_ready) return;
+    LL_LOG_W(kTag, "PMU shutdown");
+    delay(20);  // let the log line leave the UART
+    if (s_axp2101) {
+        s_axp2101->shutdown();
+    } else if (s_axp192) {
+        s_axp192->shutdown();
+    }
+    // Power drops within milliseconds. Still running a second later means
+    // the PMU kept the board on.
+    delay(1000);
+    LL_LOG_W(kTag, "PMU kept the board on");
+}
+
 } // namespace landlink::hal::pmu

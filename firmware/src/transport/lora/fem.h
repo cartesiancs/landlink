@@ -19,6 +19,9 @@ void init();
 void tx_mode();
 void rx_mode();
 
+// Switch the FEM off for good ahead of a power off (radio asleep).
+void power_off();
+
 // SX1262 output power that yields `out_dbm` at the antenna, after the FEM's
 // non-linear TX gain. Keeps the radiated power equal to boards without a PA.
 int8_t radio_power_dbm(int8_t out_dbm);

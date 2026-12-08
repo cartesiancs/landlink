@@ -22,4 +22,10 @@ bool     is_battery_present();
 // FULL is heuristic: !charging && vbus_present && battery_mv >= 4180.
 uint8_t  charge_state_byte();
 
+// Power off at the PMU (T-Beam): every rail drops and only the PWR button
+// turns the board on again. Returns only when that did not happen: the board
+// has no PMU, or the PMU kept it running (e.g. USB plugged in meanwhile).
+// The caller then falls back to hal::sleep::power_off().
+void     shutdown();
+
 } // namespace landlink::hal::pmu

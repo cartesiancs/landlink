@@ -31,6 +31,7 @@
 #include "hal/gps/gps.h"
 #include "hal/led/led.h"
 #include "hal/pmu/pmu.h"
+#include "hal/sleep/sleep.h"
 #include "hal/storage/storage.h"
 #include "mesh/channel/registry.h"
 #include "mesh/meshtastic/data_pb.h"
@@ -281,8 +282,11 @@ void setup() {
              landlink::build::kFirmwareVersion,
              landlink::build::kHardwareRev);
 
+    // Before any pin is driven: a power off left some pads latched.
+    const bool woke_by_button = landlink::hal::sleep::on_boot();
+
     landlink::hal::led::init();
-    landlink::hal::button::init();
+    landlink::hal::button::init(/*ignore_held_press=*/woke_by_button);
 
     if (!landlink::hal::pmu::init()) {
         LL_LOG_E(kTag, "PMU bring-up failed — halting");
