@@ -15,7 +15,17 @@ struct Fix {
 };
 
 bool init();
-void pump();      // drain UART → parser, call frequently
+// Drain UART into the parser and run the power schedule
+// (hal/gps/gps_schedule.h). Call frequently from one task.
+void pump();
+// The last fix. It survives while the receiver sleeps between fixes, and
+// epoch_ms keeps counting from the GPS clock (advanced by millis()).
 Fix  latest();
+
+// Receiver power, for the power status line. AlwaysOn: the board has a GPS
+// but no way to switch it off on its own (Heltec Wireless Tracker: the GNSS
+// shares Vext with the LED).
+enum class Power : uint8_t { None, On, Off, AlwaysOn };
+Power power();
 
 } // namespace landlink::hal::gps

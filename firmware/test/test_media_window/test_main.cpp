@@ -54,8 +54,45 @@ void test_union_of_nacks() {
     TEST_ASSERT_EQUAL_UINT32(3u, win::popcount64(u));
 }
 
+// Receiver limits as media_xfer.cpp sets them: 900 KiB, 220 B air chunks,
+// a bitmap sized for 900 KiB / 220 B.
+constexpr uint32_t kMaxSize   = 921600;
+constexpr uint32_t kMaxChunk  = 220;
+constexpr uint32_t kMaxChunks = 4190;
+
+void test_offer_fits_accepts_what_senders_send() {
+    TEST_ASSERT_TRUE(win::offer_fits(921600, 220, 4190, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_TRUE(win::offer_fits(1, 220, 1, kMaxSize, kMaxChunk, kMaxChunks));
+    // A smaller chunk is fine while the count still fits the bitmap.
+    TEST_ASSERT_TRUE(win::offer_fits(1000, 10, 100, kMaxSize, kMaxChunk, kMaxChunks));
+}
+
+void test_offer_fits_rejects_counts_past_the_bitmap() {
+    // A full-size file in 15 B chunks: 61440 chunks, valid chunk math, but
+    // the indexes would run about 7 KB past a 4190-bit bitmap.
+    TEST_ASSERT_EQUAL_UINT32(61440u, win::chunk_count(921600, 15));
+    TEST_ASSERT_FALSE(win::offer_fits(921600, 15, 61440, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_FALSE(win::offer_fits(921600, 1, 921600, kMaxSize, kMaxChunk, kMaxChunks));
+    // One chunk past the bitmap.
+    TEST_ASSERT_FALSE(win::offer_fits(4191, 1, 4191, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_TRUE(win::offer_fits(4190, 1, 4190, kMaxSize, kMaxChunk, kMaxChunks));
+}
+
+void test_offer_fits_rejects_bad_fields() {
+    TEST_ASSERT_FALSE(win::offer_fits(0, 220, 0, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_FALSE(win::offer_fits(921601, 220, 4191, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_FALSE(win::offer_fits(1000, 0, 0, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_FALSE(win::offer_fits(1000, 221, 5, kMaxSize, kMaxChunk, kMaxChunks));
+    // Count that does not match size / chunk.
+    TEST_ASSERT_FALSE(win::offer_fits(1000, 220, 4, kMaxSize, kMaxChunk, kMaxChunks));
+    TEST_ASSERT_FALSE(win::offer_fits(1000, 220, 6, kMaxSize, kMaxChunk, kMaxChunks));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_offer_fits_accepts_what_senders_send);
+    RUN_TEST(test_offer_fits_rejects_counts_past_the_bitmap);
+    RUN_TEST(test_offer_fits_rejects_bad_fields);
     RUN_TEST(test_chunk_math);
     RUN_TEST(test_window_len_and_mask);
     RUN_TEST(test_missing_bitmap);

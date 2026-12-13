@@ -13,10 +13,15 @@ bool     init();
 void     enable_radio(bool on);
 void     enable_gps(bool on);
 uint16_t battery_mv();
-uint8_t  battery_pct();      // rough 3.3-4.2 V linear estimate
+uint8_t  battery_pct();      // Li-ion curve (shared/util/battery_curve.h)
 bool     is_charging();
 bool     is_vbus_present();  // USB plugged in (with or without active charging)
 bool     is_battery_present();
+
+// Battery discharge current in mA from the PMU's current ADC, for power
+// measurements. AXP192 only; -1 on boards that cannot measure it (AXP2101,
+// no PMU). Reads 0 while the board runs from USB.
+int16_t  battery_discharge_ma();
 
 // Bitfield: bit0 VBUS_PRESENT, bit1 CHARGING, bit2 FULL, bit3 BATT_PRESENT.
 // FULL is heuristic: !charging && vbus_present && battery_mv >= 4180.

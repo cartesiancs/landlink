@@ -15,8 +15,6 @@ namespace landlink::features::media_xfer::store {
 
 // Locates the partition. Returns false if it is missing (media disabled).
 bool init();
-bool available();
-uint32_t capacity();
 
 // Region allocation. `base` is the absolute partition offset of the region.
 bool alloc_tx(uint32_t size, uint32_t& base);

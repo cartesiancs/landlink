@@ -1,6 +1,7 @@
 #include "airtime.h"
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,10 +40,25 @@ struct Preset {
 
 Preset s_preset;
 
+// Guards s_buckets, s_head and s_preset. They are written from lora_rx
+// (record_rx_ms) and lora_tx (record_tx_ms, the CW math) on core 1 and read
+// from mt_id on core 0 (channel_util_percent), and the radio re-tune
+// rewrites s_preset. Held only for the bucket walk / a struct copy.
+portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+class Guard {
+public:
+    Guard() { portENTER_CRITICAL(&s_mux); }
+    ~Guard() { portEXIT_CRITICAL(&s_mux); }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+};
+
 uint32_t current_epoch() {
     return millis() / kBucketMs;
 }
 
+// Caller holds Guard.
 void advance_to(uint32_t epoch) {
     // Walk the head forward until s_buckets[s_head].epoch_ms == epoch,
     // zeroing any bucket we step over. Bounded by kNumBuckets so a long idle
@@ -62,7 +78,9 @@ void advance_to(uint32_t epoch) {
 void charge(uint32_t airtime_ms) {
     if (airtime_ms == 0) return;
     const uint32_t clipped = std::min<uint32_t>(airtime_ms, kBucketMs);
-    advance_to(current_epoch());
+    const uint32_t epoch   = current_epoch();
+    Guard g;
+    advance_to(epoch);
     s_buckets[s_head].busy_ms += clipped;
 }
 
@@ -70,6 +88,7 @@ void charge(uint32_t airtime_ms) {
 
 void init() {
     const uint32_t epoch = current_epoch();
+    Guard g;
     for (size_t i = 0; i < kNumBuckets; ++i) {
         s_buckets[i].epoch_ms = epoch - (kNumBuckets - 1 - i);
         s_buckets[i].busy_ms  = 0;
@@ -81,40 +100,52 @@ void on_preset_change(uint8_t sf,
                       float    bw_khz,
                       uint8_t  cr,
                       uint16_t preamble_symbols) {
-    s_preset.valid           = (sf >= 6 && sf <= 12 && bw_khz > 0.0f);
-    s_preset.sf              = sf;
-    s_preset.bw_hz           = bw_khz * 1000.0f;
-    s_preset.cr_denom        = (cr >= 5 && cr <= 8) ? cr : 5;
-    s_preset.preamble        = preamble_symbols;
+    Preset p;
+    p.valid           = (sf >= 6 && sf <= 12 && bw_khz > 0.0f);
+    p.sf              = sf;
+    p.bw_hz           = bw_khz * 1000.0f;
+    p.cr_denom        = (cr >= 5 && cr <= 8) ? cr : 5;
+    p.preamble        = preamble_symbols;
     // Low data rate optimize is mandatory when symbol time > 16 ms, which
     // (for the bandwidths we use) means SF11 and SF12 at BW=125 kHz.
-    const float symbol_ms = static_cast<float>(1u << sf) / bw_khz;
-    s_preset.low_data_rate   = (symbol_ms > 16.0f);
-    s_preset.explicit_header = true;
-    s_preset.crc_on          = true;
+    const float symbol_ms = p.valid ? static_cast<float>(1u << sf) / bw_khz : 0.0f;
+    p.low_data_rate   = (symbol_ms > 16.0f);
+    p.explicit_header = true;
+    p.crc_on          = true;
+    Guard g;
+    s_preset = p;
 }
 
 void record_tx_ms(uint32_t airtime_ms) { charge(airtime_ms); }
 void record_rx_ms(uint32_t airtime_ms) { charge(airtime_ms); }
 
 float channel_util_percent() {
-    advance_to(current_epoch());
+    const uint32_t epoch = current_epoch();
     uint32_t sum = 0;
-    for (const Bucket& b : s_buckets) sum += b.busy_ms;
+    {
+        Guard g;
+        advance_to(epoch);
+        for (const Bucket& b : s_buckets) sum += b.busy_ms;
+    }
     if (sum >= kWindowMs) return 100.0f;
     return (static_cast<float>(sum) * 100.0f) / static_cast<float>(kWindowMs);
 }
 
 uint32_t packet_airtime_ms(size_t bytes_on_wire) {
-    if (!s_preset.valid || bytes_on_wire == 0) return 0;
+    Preset p;
+    {
+        Guard g;
+        p = s_preset;
+    }
+    if (!p.valid || bytes_on_wire == 0) return 0;
 
-    const float    sf        = static_cast<float>(s_preset.sf);
-    const float    bw        = s_preset.bw_hz;
-    const uint8_t  cr        = s_preset.cr_denom;
-    const float    preamble  = static_cast<float>(s_preset.preamble);
-    const float    de        = s_preset.low_data_rate   ? 1.0f : 0.0f;
-    const float    h_off     = s_preset.explicit_header ? 0.0f : 1.0f;
-    const float    crc_on    = s_preset.crc_on          ? 1.0f : 0.0f;
+    const float    sf        = static_cast<float>(p.sf);
+    const float    bw        = p.bw_hz;
+    const uint8_t  cr        = p.cr_denom;
+    const float    preamble  = static_cast<float>(p.preamble);
+    const float    de        = p.low_data_rate   ? 1.0f : 0.0f;
+    const float    h_off     = p.explicit_header ? 0.0f : 1.0f;
+    const float    crc_on    = p.crc_on          ? 1.0f : 0.0f;
 
     const float t_sym  = std::pow(2.0f, sf) / bw;          // seconds per symbol
     const float t_pre  = (preamble + 4.25f) * t_sym;

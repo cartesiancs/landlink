@@ -4,6 +4,7 @@
 #include "hal/pmu/pmu.h"
 #include "shared/protocol/opcodes.h"
 #include "shared/protocol/tlv_tags.h"
+#include "shared/util/battery_curve.h"
 #include "shared/util/tlv.h"
 #include "transport/ble/gatt_server.h"
 #include "transport/serial/serial_link.h"
@@ -18,13 +19,8 @@ size_t build_telemetry(uint8_t* out, size_t out_cap) {
 
     // Battery: read voltage once and derive percent locally to avoid a second
     // I2C transaction inside hal::pmu::battery_pct().
-    const uint16_t mv = hal::pmu::battery_mv();
-    uint8_t pct = 0;
-    if (mv >= 4200) {
-        pct = 100;
-    } else if (mv > 3300) {
-        pct = static_cast<uint8_t>((mv - 3300) * 100 / (4200 - 3300));
-    }
+    const uint16_t mv  = hal::pmu::battery_mv();
+    const uint8_t  pct = battery::percent_from_mv(mv);
     if (!b.put_u16(TlvTag::BATTERY_MV,    mv))                           return 0;
     if (!b.put_u8 (TlvTag::BATTERY_PCT,   pct))                          return 0;
     if (!b.put_u8 (TlvTag::CHARGE_STATE,  hal::pmu::charge_state_byte())) return 0;

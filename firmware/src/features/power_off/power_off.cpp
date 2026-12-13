@@ -49,7 +49,10 @@ void wait_for_radio_sleep() {
     // kRadioSleepTimeoutMs. Waited out before the link closes, so the device
     // is not left advertising (and taking new links) meanwhile.
     wait_for_radio_sleep();
-    // Close the link ourselves so the phone sees the drop now.
+    // Close the link ourselves so the phone sees the drop now. Stop
+    // advertising first: the disconnect would otherwise re-advertise and a
+    // phone could reconnect during the grace period below.
+    transport::ble::stop_advertising();
     transport::ble::disconnect();
     vTaskDelay(pdMS_TO_TICKS(kDisconnectGraceMs));
     LL_LOG_W(kTag, "powering off");

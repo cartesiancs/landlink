@@ -72,6 +72,9 @@
     #define LL_BOARD_LED_ACTIVE_HIGH    1
     #define LL_BOARD_BUTTON_ACTIVE_LOW  1
     #define LL_BOARD_BUTTON_PULL_UP     1
+    // Needs the hand-soldered divider on A0 (see pins_xiao_wio_sx1262.h).
+    #define LL_BOARD_HAS_BATT_ADC       1
+    #define LL_BOARD_BATT_ADC_CTRL      LL_BATT_CTRL_NONE
     #define LL_BOARD_HW_REV             "xiao-esp32s3-wio-sx1262"
     #define LL_BOARD_FW_TARGET          "xiao-esp32s3-wio-sx1262"
     // Meshtastic upstream does not yet enumerate this specific kit, so we

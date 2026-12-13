@@ -1,3 +1,9 @@
+// Compiled only with the remote relay on (LL_REMOTE_RELAY, build_info.h).
+// Without the guard the file was still built and linked while disabled,
+// and its globals (a WiFiClient) were constructed at every boot.
+#include "shared/config/build_info.h"
+#if LL_REMOTE_RELAY
+
 #include "features/remote_relay/remote_identity.h"
 
 #include <esp_random.h>
@@ -296,3 +302,5 @@ const uint8_t* e2e_key() {
 }
 
 } // namespace landlink::features::remote
+
+#endif  // LL_REMOTE_RELAY

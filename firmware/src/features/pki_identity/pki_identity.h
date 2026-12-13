@@ -32,9 +32,4 @@ bool public_key(uint8_t out[kKeyLen]);
 // Returns false if uninitialized.
 bool private_key(uint8_t out[kKeyLen]);
 
-// Forces a fresh keypair, persisting it. Used by reset-app-data flows.
-// After this, peers that cached the old public_key cannot DM us until they
-// receive our next NodeInfo broadcast.
-bool rotate();
-
 } // namespace landlink::features::pki_identity

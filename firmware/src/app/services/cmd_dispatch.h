@@ -7,9 +7,14 @@
 
 namespace landlink::app::services {
 
-// Registered as the BLE CMD handler. Routes opcodes to the relevant feature
-// module. Returns false if the opcode is unrecognized so the transport can
-// emit a generic ERROR event.
+// Creates the command lock. Call once at boot, before handle_cmd() is
+// registered with any transport.
+void init_cmd_dispatch();
+
+// Registered as the BLE and USB serial CMD handler. Routes opcodes to the
+// relevant feature module, one command at a time (callers on different
+// tasks wait for each other). Returns false if the opcode is unrecognized
+// so the transport can emit a generic ERROR event.
 bool handle_cmd(landlink::proto::Opcode op, uint8_t seq,
                 const uint8_t* payload, size_t payload_len);
 

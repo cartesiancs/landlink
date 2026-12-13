@@ -36,7 +36,7 @@ struct TxRequest {
     size_t   len             = 0;
     Priority priority        = Priority::Default;
     bool     is_rebroadcast  = false;
-    int8_t   rx_snr_db_x10   = 0;   // only valid when is_rebroadcast
+    int16_t  rx_snr_db_x10   = 0;   // dB*10, only valid when is_rebroadcast
     uint32_t not_before_ms   = 0;   // 0 = no app-level deferral
     // Remote-admin replies only: sent even while the node mode forbids
     // transmitting (receive-only), so an admin can still reach, and undo,
@@ -48,6 +48,9 @@ namespace mac {
 
 void init();
 void on_preset_change(const LoraPreset& p);
+// The radio is being re-tuned (region / preset change). Keeps queued frames
+// and drops their backoff deadlines. Call on lora_tx, before re-arming.
+void on_retune();
 void set_role(Role r);
 Role role();
 
@@ -65,7 +68,6 @@ bool cancel_rebroadcast(uint32_t src, uint32_t pkt_id);
 void tick();
 
 // Diagnostics.
-uint32_t slot_time_ms();
 float    channel_util_percent();
 size_t   queue_depth();
 

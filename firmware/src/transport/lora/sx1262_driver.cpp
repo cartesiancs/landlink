@@ -3,6 +3,7 @@
 #include <RadioLib.h>
 #include <SPI.h>
 #include <esp_random.h>
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -13,6 +14,7 @@
 #include "shared/config/board.h"
 #include "shared/config/modem_preset.h"
 #include "shared/util/log.h"
+#include "shared/util/snr.h"
 #include "transport/lora/airtime.h"
 #include "transport/lora/fem.h"
 #include "transport/lora/mac.h"
@@ -52,11 +54,42 @@ struct RxSlot {
     size_t   len     = 0;
     bool     ready   = false;
     int16_t  rssi    = 0;
-    int8_t   snr_x10 = 0;
+    int16_t  snr_x10 = 0;
 };
 
 RxSlot s_rx;
 volatile bool s_rx_irq_flag = false;
+
+// RX IRQ flags: RadioLib's defaults plus PREAMBLE_DETECTED, as upstream
+// Meshtastic (MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS). Without it the preamble bit
+// never latches, active_receive_detected() only sees HEADER_VALID, and the
+// MAC treats the ~160 ms LongFast preamble as an idle channel and knocks the
+// radio out of RX for CAD mid-packet. DIO1 still fires on RX_DONE only.
+constexpr RadioLibIrqFlags_t kRxIrqFlags =
+    RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+
+// Continuous RX with kRxIrqFlags. Every RX (re)start goes through here.
+int16_t start_rx() {
+    return s_radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, kRxIrqFlags,
+                                RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+}
+
+// Waits up to `limit_ms` for DIO1 to go high, sleeping 1 ms between polls.
+// RadioLib's blocking transmit() and scanChannel() spin on yield(), which
+// only lets equal or higher priority tasks run: lora_tx (priority 6, core 1)
+// then starved app_fsm and ota on core 1 for a whole time on air, and the CAD
+// wait had no timeout at all, so a radio that never raised DIO1 (brownout,
+// SPI glitch) hung TX, app_fsm and ota for good.
+bool wait_dio1(uint32_t limit_ms) {
+    const uint32_t start = millis();
+    while (digitalRead(pins::kLoraDio1) == LOW) {
+        if (millis() - start > limit_ms) return false;
+        // lora_tx is on the task watchdog; a long packet is not a hang.
+        (void)esp_task_wdt_reset();
+        vTaskDelay(1);
+    }
+    return true;
+}
 
 // Preset cache so primitives can recompute airtime for transmitted/received
 // packets and so reconfigure() can push to the MAC + airtime modules.
@@ -159,7 +192,8 @@ bool apply_preset(const LoraPreset& p) {
         LL_LOG_I(kTag, "applied SX1262 0x8B5 RX sensitivity patch");
     }
     s_radio.setDio1Action(on_dio1);
-    s_radio.startReceive();
+    const int16_t rc_rx = start_rx();
+    if (rc_rx != RADIOLIB_ERR_NONE) LL_LOG_W(kTag, "startReceive rc=%d", rc_rx);
     LL_LOG_I(kTag,
              "lora cfg freq=%.3f bw=%.0f sf=%u cr=4/%u sync=0x%02x preamble=%u tx=%d",
              p.freq_mhz, p.bw_khz,
@@ -201,14 +235,14 @@ void drain_rx() {
 
     const size_t pkt_len = s_radio.getPacketLength();
     if (pkt_len == 0 || pkt_len > sizeof(s_rx.buf)) {
-        s_radio.startReceive();
+        (void)start_rx();
         return;
     }
     const int rc = s_radio.readData(s_rx.buf, pkt_len);
     if (rc == RADIOLIB_ERR_NONE) {
         s_rx.len     = pkt_len;
         s_rx.rssi    = static_cast<int16_t>(s_radio.getRSSI());
-        s_rx.snr_x10 = static_cast<int8_t>(s_radio.getSNR() * 10);
+        s_rx.snr_x10 = util::snr::to_x10(s_radio.getSNR());
         s_rx.ready   = true;
         // Account the on-air time so the MAC's channel-utilization CW math
         // sees other peers' traffic, not just our own TX. Estimated from the
@@ -238,7 +272,7 @@ void drain_rx() {
     // A successful read consumes the IRQ flags, so any debounced active-RX
     // window is over.
     s_active_rx_start_ms = 0;
-    s_radio.startReceive();
+    (void)start_rx();
 }
 
 } // namespace
@@ -283,9 +317,9 @@ bool init(Region r, ModemPreset p) {
 bool reconfigure(const LoraPreset& p) {
     if (s_radio_ptr == nullptr) return false;  // radio never came up
     s_reconfiguring = true;
-    // Re-init MAC (drops the priority queue and any in-flight backoff state)
-    // and airtime accumulator so per-preset numbers can be re-derived.
-    mac::init();
+    // Reset MAC backoff (the queue itself is kept, see mac::on_retune) and
+    // the airtime accumulator so per-preset numbers can be re-derived.
+    mac::on_retune();
     airtime::init();
     s_rx.ready          = false;
     s_rx_irq_flag       = false;
@@ -294,12 +328,6 @@ bool reconfigure(const LoraPreset& p) {
     const bool ok = apply_preset(p);
     s_reconfiguring = false;
     return ok;
-}
-
-bool set_region(Region r) {
-    if (!reconfigure(build_lora_preset(r, s_active_preset))) return false;
-    s_active_region = r;
-    return true;
 }
 
 bool queue_tx(const uint8_t* frame, size_t frame_len) {
@@ -421,7 +449,17 @@ bool standby() {
 
 int channel_activity_detected() {
     if (s_radio_ptr == nullptr) return -1;
-    const int rc = s_radio.scanChannel();
+    int rc = s_radio.startChannelScan();
+    if (rc != RADIOLIB_ERR_NONE) return rc;
+    // CAD listens for a few symbols, never longer than the preamble, so
+    // twice the preamble time plus a margin is a generous bound.
+    const uint32_t limit_ms = 2u * s_preamble_time_ms + 50u;
+    if (!wait_dio1(limit_ms)) {
+        (void)s_radio.standby();
+        LL_LOG_W(kTag, "CAD: no DIO1 within %u ms", static_cast<unsigned>(limit_ms));
+        return RADIOLIB_ERR_RX_TIMEOUT;
+    }
+    rc = s_radio.getChannelScanResult();
     if (rc == RADIOLIB_CHANNEL_FREE)     return 0;
     if (rc == RADIOLIB_LORA_DETECTED ||
         rc == RADIOLIB_PREAMBLE_DETECTED) return 1;
@@ -444,14 +482,20 @@ bool active_receive_detected() {
     }
     const uint32_t elapsed = now - s_active_rx_start_ms;
     if (elapsed > 2u * s_preamble_time_ms) {
+        // Both flags latch until cleared. Clear a stale one, or it would
+        // restart this window on the next call and keep the channel
+        // looking busy.
         if (!header) {
             // Preamble decayed without producing a valid header: false alarm.
             s_active_rx_start_ms = 0;
+            (void)s_radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
             return false;
         }
         if (elapsed > s_max_packet_time_ms) {
             // Header_valid latched too long: stale flag, ignore.
             s_active_rx_start_ms = 0;
+            (void)s_radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED |
+                                        RADIOLIB_SX126X_IRQ_HEADER_VALID);
             return false;
         }
     }
@@ -479,9 +523,18 @@ bool transmit_sync(const uint8_t* buf, size_t len, uint32_t* out_airtime_ms) {
              static_cast<unsigned>(dump_n),
              hex);
 
+    // RadioLib's transmit() with its own wait swapped for wait_dio1(): same
+    // timeout (5 ms + 5x time on air), but lower-priority tasks on this core
+    // run during the packet.
     fem::tx_mode();
-    const int rc = s_radio.transmit(const_cast<uint8_t*>(buf),
-                                    static_cast<size_t>(len));
+    int rc = s_radio.startTransmit(buf, len);
+    if (rc == RADIOLIB_ERR_NONE) {
+        const uint32_t limit_ms =
+            5u + static_cast<uint32_t>((s_radio.getTimeOnAir(len) * 5u) / 1000u);
+        const bool done = wait_dio1(limit_ms);
+        const int finish = s_radio.finishTransmit();
+        rc = done ? finish : RADIOLIB_ERR_TX_TIMEOUT;
+    }
     fem::rx_mode();
     if (out_airtime_ms) *out_airtime_ms = airtime::packet_airtime_ms(len);
     if (rc != RADIOLIB_ERR_NONE) {
@@ -493,7 +546,7 @@ bool transmit_sync(const uint8_t* buf, size_t len, uint32_t* out_airtime_ms) {
 
 bool start_receive() {
     if (s_radio_ptr == nullptr) return false;
-    return s_radio.startReceive() == RADIOLIB_ERR_NONE;
+    return start_rx() == RADIOLIB_ERR_NONE;
 }
 
 void clear_rx_irq_flag() {

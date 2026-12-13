@@ -481,8 +481,121 @@ void test_telemetry_encode_overflow_returns_zero() {
     TEST_ASSERT_EQUAL_size_t(0, encode_telemetry_device_metrics(1u, m, buf, sizeof(buf)));
 }
 
+// ---- Hostile input -------------------------------------------------------
+// Every decoder below runs on frames from the air (decode_data on anything
+// the channel PSK opens, which includes the public default key). A length
+// prefix near 2^64 used to wrap `off + len` past zero: the bound check
+// passed and `off += len` sent the parser back to the start, looping
+// forever on the rx task while it held the router lock.
+
+// [key][10-byte varint 2^64 - 11 + land]: an 11-byte frame whose length
+// wraps the old `off + len` sum to `land` (0..10). land = 0 restarts the parse
+// (endless loop), land > 0 jumps into the middle of the frame.
+size_t wrapping_len_frame(uint8_t key, uint64_t land, uint8_t out[11]) {
+    out[0] = key;
+    size_t off = 1;
+    const uint64_t len = UINT64_MAX - 10u + land;  // 2^64 - 11 + land
+    TEST_ASSERT_TRUE(pb::put_varint(out, 11, off, len));
+    TEST_ASSERT_EQUAL_size_t(11, off);
+    return off;
+}
+
+void test_data_wrapping_payload_len_rejected() {
+    // The exact frame that hung the rx task.
+    const uint8_t pkt[] = { 0x12, 0xF5, 0xFF, 0xFF, 0xFF, 0xFF,
+                            0xFF, 0xFF, 0xFF, 0xFF, 0x01 };
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(pkt, sizeof(pkt), d));
+
+    uint8_t buf[11];
+    for (uint64_t land = 0; land < 11; ++land) {
+        const size_t n = wrapping_len_frame(0x12, land, buf);
+        TEST_ASSERT_FALSE(decode_data(buf, n, d));
+    }
+}
+
+void test_data_unknown_len_delim_wrapping_rejected() {
+    // Field 15, wire 2: goes through skip_field.
+    uint8_t buf[11];
+    const size_t n = wrapping_len_frame(static_cast<uint8_t>((15 << 3) | 2), 0, buf);
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(buf, n, d));
+}
+
+void test_user_wrapping_lengths_rejected() {
+    // id (1), long_name (2), short_name (3), public_key (8).
+    const uint8_t keys[] = { (1 << 3) | 2, (2 << 3) | 2, (3 << 3) | 2, (8 << 3) | 2 };
+    uint8_t buf[11];
+    for (uint8_t key : keys) {
+        for (uint64_t land = 0; land < 11; ++land) {
+            const size_t n = wrapping_len_frame(key, land, buf);
+            UserMessage u;
+            TEST_ASSERT_FALSE(decode_user(buf, n, u));
+        }
+    }
+}
+
+void test_telemetry_wrapping_len_rejected() {
+    uint8_t buf[11];
+    for (uint64_t land = 0; land < 11; ++land) {
+        const size_t n = wrapping_len_frame((2 << 3) | 2, land, buf);
+        DeviceMetricsMessage m;
+        TEST_ASSERT_FALSE(decode_telemetry_device_metrics(buf, n, m));
+    }
+}
+
+void test_len_past_end_rejected() {
+    // payload claims 6 bytes, 5 follow.
+    const uint8_t pkt[] = { 0x08, 0x01, 0x12, 0x06, 'h', 'e', 'l', 'l', 'o' };
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(pkt, sizeof(pkt), d));
+    UserMessage u;
+    const uint8_t user[] = { 0x12, 0x06, 'h', 'e', 'l', 'l', 'o' };
+    TEST_ASSERT_FALSE(decode_user(user, sizeof(user), u));
+}
+
+void test_overlong_varint_rejected() {
+    // portnum with a 10th byte carrying more than bit 63.
+    const uint8_t pkt[] = { 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                            0xFF, 0xFF, 0xFF, 0xFF, 0x02 };
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(pkt, sizeof(pkt), d));
+    // The longest legal encoding (bit 63 set) still decodes.
+    const uint8_t ok[] = { 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                           0xFF, 0xFF, 0xFF, 0xFF, 0x01 };
+    TEST_ASSERT_TRUE(decode_data(ok, sizeof(ok), d));
+}
+
+void test_huge_field_number_does_not_alias() {
+    // Field number 2^32 + 2 used to truncate to field 2 (payload).
+    uint8_t buf[24];
+    size_t off = 0;
+    const uint64_t key = ((uint64_t{1} << 32) + 2u) << 3 | 2u;
+    TEST_ASSERT_TRUE(pb::put_varint(buf, sizeof(buf), off, key));
+    buf[off++] = 0x02;
+    buf[off++] = 'h';
+    buf[off++] = 'i';
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(buf, off, d));
+    TEST_ASSERT_NULL(d.payload);
+}
+
+void test_field_zero_rejected() {
+    const uint8_t pkt[] = { 0x00, 0x01 };
+    DataMessage d;
+    TEST_ASSERT_FALSE(decode_data(pkt, sizeof(pkt), d));
+}
+
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
+    RUN_TEST(test_data_wrapping_payload_len_rejected);
+    RUN_TEST(test_data_unknown_len_delim_wrapping_rejected);
+    RUN_TEST(test_user_wrapping_lengths_rejected);
+    RUN_TEST(test_telemetry_wrapping_len_rejected);
+    RUN_TEST(test_len_past_end_rejected);
+    RUN_TEST(test_overlong_varint_rejected);
+    RUN_TEST(test_huge_field_number_does_not_alias);
+    RUN_TEST(test_field_zero_rejected);
     RUN_TEST(test_encode_reply_and_emoji);
     RUN_TEST(test_encode_zero_reply_and_emoji_are_omitted);
     RUN_TEST(test_encode_reply_overflow_returns_zero);

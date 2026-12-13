@@ -4,9 +4,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
 
 #include "app/fsm/fsm.h"
 #include "app/services/admin_service.h"
+#include "app/services/power_policy.h"
 #include "app/services/wmesh_service.h"
 #include "features/factory_reset/factory_reset.h"
 #include "features/mesh_chat/mesh_chat.h"
@@ -90,6 +92,7 @@ TaskHandle_t s_telemetry_task = nullptr;
 
 [[noreturn]] void telemetry_task(void*) {
     uint32_t last_mem_log = 0;
+    uint32_t last_pwr_log = 0;
     for (;;) {
         // Internal RAM is the scarce pool on classic ESP32 boards (Wi-Fi,
         // BLE, task stacks and mbedtls all draw on it; PSRAM can't serve
@@ -102,6 +105,10 @@ TaskHandle_t s_telemetry_task = nullptr;
                      static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
                      static_cast<unsigned>(heap_caps_get_minimum_free_size(kInternal)),
                      static_cast<unsigned>(heap_caps_get_largest_free_block(kInternal)));
+        }
+        if (now - last_pwr_log >= power::kStatusPeriodMs || last_pwr_log == 0) {
+            last_pwr_log = now;
+            power::log_status();
         }
         (void)features::telemetry::push();
         // Persist any dirty pki_keystore entries to NVS. The 3s cadence is
@@ -208,6 +215,9 @@ void send_position_or_telemetry() {
     // staying cheap. All WiFi work lives here so the BLE thread never blocks.
     for (;;) {
         features::wifi::tick(millis());
+        // CPU clock follows the Wi-Fi radio and OTA (power_rules.h). Only
+        // this task changes the clock.
+        power::tick();
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
@@ -223,11 +233,25 @@ void send_position_or_telemetry() {
 }
 #endif
 
+// The LoRa tasks run on core 1, where the idle task is not watched
+// (CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 is off), so they subscribe to
+// the task watchdog themselves: a radio or code path that stops returning
+// resets the device instead of silencing LoRa for good. The radio waits
+// inside a transmit feed it (sx1262_driver.cpp wait_dio1), since a packet
+// on the slow presets can outlast the 5 s timeout.
+void watch_this_task(const char* name) {
+    if (esp_task_wdt_add(nullptr) != ESP_OK) {
+        LL_LOG_W(kTag, "%s: task watchdog subscribe failed", name);
+    }
+}
+
 [[noreturn]] void lora_tx_task(void*) {
     // ack_tick() is gone — mesh_chat now enqueues ACKs directly to the MAC
     // priority queue (with TxRequest::not_before_ms for broadcast-ACK jitter)
     // so the deferred-build path is no longer needed.
+    watch_this_task("lora_tx");
     for (;;) {
+        (void)esp_task_wdt_reset();
         transport::lora::tx_tick();
         vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -236,7 +260,9 @@ void send_position_or_telemetry() {
 [[noreturn]] void lora_rx_task(void*) {
     uint8_t buf[mesh::meshtastic::kMaxFrame];
     transport::lora::RxReport rep;
+    watch_this_task("lora_rx");
     for (;;) {
+        (void)esp_task_wdt_reset();
         if (transport::lora::poll_rx(buf, sizeof(buf), rep)) {
             // Transmit-only nodes drop everything they hear: no app delivery,
             // no ACK replies, no peer events, no relay. The one exception is

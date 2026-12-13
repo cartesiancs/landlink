@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "shared/protocol/opcodes.h"
+#include "shared/protocol/tlv_tags.h"
 #include "shared/protocol/serial_frame.h"
 #include "shared/util/log.h"
 #include "transport/serial/host_listen.h"
@@ -190,7 +191,9 @@ void handle_cmd_frame(const uint8_t* p, size_t len) {
     if (!handled) {
         // Same generic reply the BLE CMD path sends for an unknown opcode.
         // Serial only: the BLE path answers its own unknown opcodes.
-        const uint8_t err_payload[3] = { 0xF0, 0x01, 0x01 /* BAD_ARG */ };
+        const uint8_t err_payload[3] = {
+            static_cast<uint8_t>(proto::TlvTag::ERR_CODE), 0x01,
+            static_cast<uint8_t>(proto::ErrorCode::BAD_ARG) };
         send_evt(Opcode::ERROR, seq, err_payload, sizeof(err_payload));
     }
 }

@@ -532,6 +532,7 @@ void init(uint32_t self_id) {
     s_queue   = xQueueCreate(kQueueDepth, sizeof(RxItem));
     ra::admin_keys::init();
     features::pki_keystore::set_pin_predicate(&pin_admin_key);
+    features::pki_keystore::refresh_pins();
     mesh::protocol::meshtastic_router().set_pki_fallback_keys(&fallback_keys);
 
     // A remote radio change that was neither confirmed nor reverted before a
@@ -605,7 +606,10 @@ SendResult send_request(uint32_t dst,
         return SendResult::BadArg;
     }
     if (!node_mode::can_transmit()) return SendResult::NotAllowed;
-    if (pubkey != nullptr) (void)features::pki_keystore::record(dst, pubkey);
+    if (pubkey != nullptr) {
+        (void)features::pki_keystore::record(dst, pubkey,
+                                             features::pki_keystore::KeySource::Host);
+    }
     uint8_t key[32];
     if (!features::pki_keystore::lookup(dst, key)) return SendResult::NoKey;
 

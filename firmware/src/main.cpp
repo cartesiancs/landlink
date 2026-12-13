@@ -43,6 +43,7 @@
 #include "shared/protocol/opcodes.h"
 #include "shared/protocol/tlv_tags.h"
 #include "shared/util/log.h"
+#include "shared/util/snr.h"
 #include "shared/util/tlv.h"
 #include "shared/util/x25519.h"
 #include "transport/ble/gatt_server.h"
@@ -143,7 +144,8 @@ void emit_peer_found(const landlink::mesh::meshtastic::Header& h,
     if (const auto* rx = landlink::mesh::protocol::current_rx_metrics()) {
         report.has_rx     = true;
         report.rssi_dbm   = rx->rssi_dbm;
-        report.snr_db_x10 = rx->snr_db_x10;
+        // The app's SNR field is one byte: saturate, never wrap.
+        report.snr_db_x10 = landlink::util::snr::to_wire_i8(rx->snr_db_x10);
     }
     // hop_start 0 means the sender predates hop_start (unknown distance).
     if (h.hop_start != 0 && h.hop_start >= h.hop_limit) {
@@ -230,9 +232,14 @@ void meshtastic_payload_sink(uint8_t channel_index,
         UserMessage user;
         const bool user_ok = decode_user(data.payload, data.payload_len, user);
         if (user_ok && user.has_public_key && user.public_key != nullptr) {
-            landlink::features::pki_keystore::record(h.src, user.public_key);
-            LL_LOG_I(kTag, "mt rx: cached pki pub for src=%08x",
-                     static_cast<unsigned>(h.src));
+            // Unauthenticated: fills an empty slot only, never replaces a
+            // cached key (see pki_keystore/key_policy.h).
+            if (landlink::features::pki_keystore::record(
+                    h.src, user.public_key,
+                    landlink::features::pki_keystore::KeySource::Broadcast)) {
+                LL_LOG_I(kTag, "mt rx: cached pki pub for src=%08x",
+                         static_cast<unsigned>(h.src));
+            }
         }
         // Mirror upstream NodeInfoModule: when the peer explicitly asked for
         // a NodeInfo reply (want_response=true), answer once with our own
@@ -288,10 +295,15 @@ void setup() {
     landlink::hal::led::init();
     landlink::hal::button::init(/*ignore_held_press=*/woke_by_button);
 
-    if (!landlink::hal::pmu::init()) {
-        LL_LOG_E(kTag, "PMU bring-up failed — halting");
-        landlink::app::fsm::notify_fault("pmu");
-        return;
+    // A PMU that does not answer (I2C glitch, bad board) used to end setup()
+    // here: no BLE, no USB serial link, no tasks, so the fault LED pattern
+    // never ran and the device could be neither reached nor updated. Carry
+    // on and sit in FAULT instead. Every pmu:: accessor checks its own ready
+    // flag, and on T-Beams the radio (powered through the PMU) reports its
+    // own failure below.
+    const bool pmu_ok = landlink::hal::pmu::init();
+    if (!pmu_ok) {
+        LL_LOG_E(kTag, "PMU bring-up failed; continuing in FAULT state");
     }
 
     if (!landlink::hal::storage::init()) {
@@ -313,12 +325,19 @@ void setup() {
     }
 
     landlink::transport::ble::init(node_id);
+    // After BLE (the hardware RNG only yields true entropy with a radio on)
+    // and before the PKI keypair and any task: creates the RNG lock the PKI
+    // and Wi-Fi mesh crypto share across tasks, and seeds the DRBG.
+    if (!landlink::util::x25519::init_rng()) {
+        LL_LOG_E(kTag, "rng seeding failed; PKI will retry on first use");
+    }
     landlink::transport::ble::set_info(
         landlink::build::kFirmwareVersion,
         landlink::build::kHardwareRev,
         landlink::build::kFirmwareTarget,
         node_id,
         landlink::build::kProtoVersion);
+    landlink::app::services::init_cmd_dispatch();
     landlink::transport::ble::set_cmd_handler(
         landlink::app::services::handle_cmd);
     landlink::features::ota::init();
@@ -420,6 +439,8 @@ void setup() {
 #endif
 
     landlink::app::fsm::init();
+    // FAULT is sticky: the FSM never leaves it on its own.
+    if (!pmu_ok) landlink::app::fsm::notify_fault("pmu");
     landlink::app::services::spawn_tasks();
 
     LL_LOG_I(kTag, "setup complete");

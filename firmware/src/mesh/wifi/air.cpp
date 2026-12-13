@@ -41,12 +41,15 @@ PeerKeyCache s_peer_keys[kPeerKeySlots];
 uint32_t s_peer_tick = 0;
 
 bool channel_key(uint8_t index, uint8_t out[32], uint8_t* out_hash) {
-    const channel::Slot* slot = channel::get(index);
-    if (slot == nullptr || index >= channel::kMaxSlots) return false;
-    ChannelKeyCache& c = s_ch_keys[index];
+    if (index >= channel::kMaxSlots) return false;
+    // Epoch first, then the slot: a change landing in between makes the
+    // cached epoch stale, so the next call recomputes (never the reverse).
     const uint32_t epoch = channel::epoch();
+    channel::Crypto slot;
+    if (!channel::get_crypto(index, slot)) return false;
+    ChannelKeyCache& c = s_ch_keys[index];
     if (!c.valid || c.epoch != epoch) {
-        if (!hkdf_sha256(nullptr, 0, slot->key.bytes, slot->key.len,
+        if (!hkdf_sha256(nullptr, 0, slot.key.bytes, slot.key.len,
                          reinterpret_cast<const uint8_t*>(kChannelInfo),
                          sizeof(kChannelInfo) - 1, c.key, sizeof(c.key))) {
             return false;
@@ -55,7 +58,7 @@ bool channel_key(uint8_t index, uint8_t out[32], uint8_t* out_hash) {
         c.epoch = epoch;
     }
     std::memcpy(out, c.key, 32);
-    if (out_hash != nullptr) *out_hash = slot->mt_hash;
+    if (out_hash != nullptr) *out_hash = slot.mt_hash;
     return true;
 }
 
@@ -158,7 +161,7 @@ NeighborTable& neighbors() {
 }
 
 bool channel_exists(uint8_t ch_index) {
-    return ch_index < channel::kMaxSlots && channel::get(ch_index) != nullptr;
+    return channel::occupied(ch_index);
 }
 
 Keying choose_keying(uint32_t dst, uint8_t ch_index) {

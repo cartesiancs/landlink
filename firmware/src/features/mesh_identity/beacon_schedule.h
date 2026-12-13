@@ -13,6 +13,8 @@
 
 #include <cstdint>
 
+#include "shared/util/battery_curve.h"
+
 namespace landlink::features::mesh_identity {
 
 // WHY: 5 min keeps Offline detection near 10 min for 12 packets/h per node
@@ -42,13 +44,11 @@ constexpr BeaconKind beacon_slot_kind(uint32_t slot) {
 }
 
 // Meshtastic DeviceMetrics.battery_level: 0..100 from the cell voltage
-// (the same rough 3.3-4.2 V line as the host telemetry), or 101 when no
-// battery is fitted and the board runs on external power.
+// (the same Li-ion curve as the host telemetry, shared/util/battery_curve.h),
+// or 101 when no battery is fitted and the board runs on external power.
 constexpr uint32_t battery_level_for(uint16_t battery_mv, bool battery_present) {
     if (!battery_present) return 101;
-    if (battery_mv >= 4200) return 100;
-    if (battery_mv <= 3300) return 0;
-    return static_cast<uint32_t>(battery_mv - 3300) * 100U / (4200U - 3300U);
+    return battery::percent_from_mv(battery_mv);
 }
 
 } // namespace landlink::features::mesh_identity

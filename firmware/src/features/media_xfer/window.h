@@ -18,6 +18,20 @@ inline uint32_t chunk_count(uint32_t size, uint32_t chunk) {
     return chunk == 0 ? 0 : (size + chunk - 1) / chunk;
 }
 
+// Receiver side: whether an offered file (size, chunk size, chunk count, all
+// from the air) fits this receiver's limits and its received bitmap of
+// `max_chunks` bits. The bitmap bound is the one that keeps memory safe: a
+// small chunk size makes `count` large, and every chunk index below `count`
+// is later written into the bitmap.
+inline bool offer_fits(uint32_t size, uint32_t chunk, uint32_t count,
+                       uint32_t max_size, uint32_t max_chunk,
+                       uint32_t max_chunks) {
+    if (size == 0 || size > max_size) return false;
+    if (chunk == 0 || chunk > max_chunk) return false;
+    if (count != chunk_count(size, chunk)) return false;
+    return count <= max_chunks;
+}
+
 inline uint32_t window_count(uint32_t chunks) {
     return (chunks + kWindow - 1) / kWindow;
 }

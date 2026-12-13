@@ -11,6 +11,7 @@
 #include "features/factory_reset/factory_reset_plan.h"
 #include "hal/storage/storage.h"
 #include "shared/protocol/opcodes.h"
+#include "shared/protocol/tlv_tags.h"
 #include "shared/util/log.h"
 #include "transport/ble/gatt_server.h"
 
@@ -53,7 +54,8 @@ Job s_job{};
                                        nullptr, 0);
         } else {
             const uint8_t err[3] = {
-                0xF0, 0x01, static_cast<uint8_t>(ErrorCode::STORAGE_FAIL)
+                static_cast<uint8_t>(proto::TlvTag::ERR_CODE), 0x01,
+                static_cast<uint8_t>(ErrorCode::STORAGE_FAIL)
             };
             transport::ble::notify_evt(Opcode::ERROR, job.seq, err, sizeof(err));
         }

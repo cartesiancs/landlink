@@ -11,6 +11,8 @@
 
 #ifndef LL_NATIVE_TEST
 #include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <mbedtls/platform.h>
 #endif
 
@@ -19,7 +21,43 @@ namespace {
 
 mbedtls_entropy_context  s_ent;
 mbedtls_ctr_drbg_context s_drbg;
-bool                     s_rng_ready = false;
+bool                     s_rng_ready = false;  // guarded by RngLock
+
+#ifndef LL_NATIVE_TEST
+// Guards s_ent / s_drbg / s_rng_ready. Held across a whole ECDH because
+// mbedtls draws blinding values from the DRBG in the middle of it.
+SemaphoreHandle_t s_rng_mtx = nullptr;
+
+class RngLock {
+public:
+    RngLock() : held_(s_rng_mtx != nullptr &&
+                      xSemaphoreTake(s_rng_mtx, portMAX_DELAY) == pdTRUE) {}
+    ~RngLock() { if (held_) xSemaphoreGive(s_rng_mtx); }
+    RngLock(const RngLock&) = delete;
+    RngLock& operator=(const RngLock&) = delete;
+private:
+    bool held_;
+};
+#else
+struct RngLock {};
+#endif
+
+// Seeds the DRBG once. Caller holds RngLock.
+bool seed_rng_locked() {
+    if (s_rng_ready) return true;
+    mbedtls_entropy_init(&s_ent);
+    mbedtls_ctr_drbg_init(&s_drbg);
+    const char* pers = "landlink-x25519";
+    if (mbedtls_ctr_drbg_seed(&s_drbg, mbedtls_entropy_func, &s_ent,
+                              reinterpret_cast<const uint8_t*>(pers),
+                              std::strlen(pers)) != 0) {
+        mbedtls_ctr_drbg_free(&s_drbg);
+        mbedtls_entropy_free(&s_ent);
+        return false;
+    }
+    s_rng_ready = true;
+    return true;
+}
 
 #ifndef LL_NATIVE_TEST
 void* calloc_internal_then_psram(size_t n, size_t size) {
@@ -42,21 +80,16 @@ bool install_mbedtls_allocator() {
 }
 
 bool init_rng() {
-    if (s_rng_ready) return true;
-    mbedtls_entropy_init(&s_ent);
-    mbedtls_ctr_drbg_init(&s_drbg);
-    const char* pers = "landlink-x25519";
-    if (mbedtls_ctr_drbg_seed(&s_drbg, mbedtls_entropy_func, &s_ent,
-                              reinterpret_cast<const uint8_t*>(pers),
-                              std::strlen(pers)) != 0) {
-        return false;
-    }
-    s_rng_ready = true;
-    return true;
+#ifndef LL_NATIVE_TEST
+    if (s_rng_mtx == nullptr) s_rng_mtx = xSemaphoreCreateMutex();
+#endif
+    RngLock lock;
+    return seed_rng_locked();
 }
 
 bool make_keypair(uint8_t priv[32], uint8_t pub[32]) {
-    if (!init_rng()) return false;
+    RngLock lock;
+    if (!seed_rng_locked()) return false;
     mbedtls_ecdh_context ctx;
     mbedtls_ecdh_init(&ctx);
     int rc = mbedtls_ecp_group_load(&ctx.grp, MBEDTLS_ECP_DP_CURVE25519);
@@ -73,7 +106,8 @@ bool make_keypair(uint8_t priv[32], uint8_t pub[32]) {
 bool compute_shared(const uint8_t priv[32],
                     const uint8_t peer_pub[32],
                     uint8_t       shared[32]) {
-    if (!init_rng()) return false;
+    RngLock lock;
+    if (!seed_rng_locked()) return false;
     // RFC 7748 section 5: X25519 implementations MUST mask the most
     // significant bit of the received u-coordinate. mbedtls rejects a value
     // with bit 255 set instead, so such a key (never produced by an honest
@@ -106,7 +140,8 @@ bool compute_shared(const uint8_t priv[32],
 }
 
 int random_callback(void* /*unused*/, uint8_t* out, size_t len) {
-    if (!init_rng()) {
+    RngLock lock;
+    if (!seed_rng_locked()) {
         LL_LOG_W("x25519", "rng init failed");
         return -1;
     }

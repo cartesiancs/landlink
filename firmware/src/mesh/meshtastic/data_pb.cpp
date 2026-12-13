@@ -15,6 +15,8 @@ using pb::put_fixed32;
 using pb::put_key;
 using pb::put_varint;
 using pb::read_fixed32;
+using pb::read_key;
+using pb::read_len_delim;
 using pb::read_varint;
 using pb::skip_field;
 
@@ -167,31 +169,21 @@ bool decode_user(const uint8_t* buf, size_t buf_len, UserMessage& out) {
     out = UserMessage{};
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
         if (field == 1 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
-            out.id     = reinterpret_cast<const char*>(buf + off);
-            out.id_len = static_cast<size_t>(len);
-            off += len;
+            const uint8_t* data = nullptr;
+            if (!read_len_delim(buf, buf_len, off, data, out.id_len)) return false;
+            out.id = reinterpret_cast<const char*>(data);
         } else if (field == 2 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
-            out.long_name     = reinterpret_cast<const char*>(buf + off);
-            out.long_name_len = static_cast<size_t>(len);
-            off += len;
+            const uint8_t* data = nullptr;
+            if (!read_len_delim(buf, buf_len, off, data, out.long_name_len)) return false;
+            out.long_name = reinterpret_cast<const char*>(data);
         } else if (field == 3 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
-            out.short_name     = reinterpret_cast<const char*>(buf + off);
-            out.short_name_len = static_cast<size_t>(len);
-            off += len;
+            const uint8_t* data = nullptr;
+            if (!read_len_delim(buf, buf_len, off, data, out.short_name_len)) return false;
+            out.short_name = reinterpret_cast<const char*>(data);
         } else if (field == 5 && wire == kWireVarint) {
             uint64_t v;
             if (!read_varint(buf, buf_len, off, v)) return false;
@@ -202,16 +194,15 @@ bool decode_user(const uint8_t* buf, size_t buf_len, UserMessage& out) {
             out.role     = static_cast<uint32_t>(v);
             out.has_role = true;
         } else if (field == 8 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
+            const uint8_t* data = nullptr;
+            size_t         len  = 0;
+            if (!read_len_delim(buf, buf_len, off, data, len)) return false;
             // Reject keys with the wrong length silently to match the app's
             // robust-parse convention. Field is treated as absent.
             if (len == 32) {
-                out.public_key     = buf + off;
+                out.public_key     = data;
                 out.has_public_key = true;
             }
-            off += len;
         } else {
             if (!skip_field(buf, buf_len, off, wire)) return false;
         }
@@ -253,10 +244,9 @@ bool decode_position(const uint8_t* buf, size_t buf_len, PositionMessage& out) {
     out = PositionMessage{};
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
         if (field == 1 && wire == kWireFixed32) {
             uint32_t v;
             if (!read_fixed32(buf, buf_len, off, v)) return false;
@@ -291,10 +281,9 @@ bool decode_device_metrics(const uint8_t* buf, size_t buf_len,
                            DeviceMetricsMessage& out) {
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
         if (field == 1 && wire == kWireVarint) {
             uint64_t v;
             if (!read_varint(buf, buf_len, off, v)) return false;
@@ -389,19 +378,15 @@ bool decode_telemetry_device_metrics(const uint8_t* buf, size_t buf_len,
     bool found = false;
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
         if (field == 2 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
-            if (!decode_device_metrics(buf + off, static_cast<size_t>(len), out)) {
-                return false;
-            }
+            const uint8_t* data = nullptr;
+            size_t         len  = 0;
+            if (!read_len_delim(buf, buf_len, off, data, len)) return false;
+            if (!decode_device_metrics(data, len, out)) return false;
             found = true;
-            off += len;
         } else {
             if (!skip_field(buf, buf_len, off, wire)) return false;
         }
@@ -413,22 +398,18 @@ bool decode_data(const uint8_t* buf, size_t buf_len, DataMessage& out) {
     out = DataMessage{};
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
 
         if (field == 1 && wire == kWireVarint) {
             uint64_t v;
             if (!read_varint(buf, buf_len, off, v)) return false;
             out.portnum = static_cast<uint32_t>(v);
         } else if (field == 2 && wire == kWireLenDelim) {
-            uint64_t len;
-            if (!read_varint(buf, buf_len, off, len)) return false;
-            if (off + len > buf_len) return false;
-            out.payload     = buf + off;
-            out.payload_len = static_cast<size_t>(len);
-            off += len;
+            if (!read_len_delim(buf, buf_len, off, out.payload, out.payload_len)) {
+                return false;
+            }
         } else if (field == 3 && wire == kWireVarint) {
             uint64_t v;
             if (!read_varint(buf, buf_len, off, v)) return false;
@@ -465,10 +446,9 @@ bool decode_routing_error(const uint8_t* buf, size_t buf_len, uint32_t& out_erro
     out_error = 0;
     size_t off = 0;
     while (off < buf_len) {
-        uint64_t key;
-        if (!read_varint(buf, buf_len, off, key)) return false;
-        const uint32_t field = static_cast<uint32_t>(key >> 3);
-        const uint8_t  wire  = static_cast<uint8_t>(key & 0x7);
+        uint32_t field = 0;
+        uint8_t  wire  = 0;
+        if (!read_key(buf, buf_len, off, field, wire)) return false;
         if (field == 3 && wire == kWireVarint) {
             uint64_t v;
             if (!read_varint(buf, buf_len, off, v)) return false;

@@ -10,9 +10,8 @@
 // mesh clock sync, so receivers without their own GPS/NTP can derive a
 // real wall clock from our broadcasts.
 //
-// Both broadcasts go out over LoRa via the active Meshtastic router with
-// want_ack=false. They are no-ops when the protocol mode is not
-// MESHTASTIC, so the scheduling task can fire unconditionally.
+// Both broadcasts go out over LoRa via the Meshtastic router with
+// want_ack=false.
 
 #include <cstddef>
 #include <cstdint>

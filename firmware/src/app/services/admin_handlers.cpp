@@ -9,6 +9,7 @@
 #include "features/mesh_identity/mesh_identity.h"
 #include "features/ota/ota.h"
 #include "features/pki_identity/pki_identity.h"
+#include "features/pki_keystore/pki_keystore.h"
 #include "features/power_off/power_off.h"
 #include "features/reboot/reboot.h"
 #include "features/reboot/reboot_plan.h"
@@ -100,20 +101,21 @@ void get_channel(const pbx::Request& req, HandlerOutput& out) {
     const uint8_t index = static_cast<uint8_t>(req.varint - 1);
     pbx::ChannelMsg c;
     c.index = index;
-    const mesh::channel::Slot* slot = mesh::channel::get(index);
-    if (slot == nullptr) {
+    // c points into this copy, which outlives encode_channel() below.
+    mesh::channel::Slot slot;
+    if (!mesh::channel::get(index, slot)) {
         c.role = pbx::channel_role::kDisabled;
     } else {
-        c.role = slot->role == mesh::channel::RolePrimary
+        c.role = slot.role == mesh::channel::RolePrimary
                      ? pbx::channel_role::kPrimary
-                     : (slot->role == mesh::channel::RoleDisabled
+                     : (slot.role == mesh::channel::RoleDisabled
                             ? pbx::channel_role::kDisabled
                             : pbx::channel_role::kSecondary);
         c.has_settings = true;
-        c.psk          = slot->psk_raw;
-        c.psk_len      = slot->psk_raw_len;
-        c.name         = slot->name;
-        c.name_len     = std::strlen(slot->name);
+        c.psk          = slot.psk_raw;
+        c.psk_len      = slot.psk_raw_len;
+        c.name         = slot.name;
+        c.name_len     = std::strlen(slot.name);
     }
     const size_t n = pbx::encode_channel(c, out.body, sizeof(out.body));
     if (n == 0 && (c.index != 0 || c.has_settings || c.role != 0)) {
@@ -321,8 +323,13 @@ void set_lora(const pbx::ConfigSection& sec, const HandlerInput& in,
     } else if (mode == node_mode::NodeMode::RxOnly) {
         next_mode = node_mode::NodeMode::Relay;
     }
-    if (next_mode != mode) {
-        hal::storage::set_u8("ll.radio", "mode", static_cast<uint8_t>(next_mode));
+    if (next_mode != mode &&
+        !hal::storage::set_u8("ll.radio", "mode", static_cast<uint8_t>(next_mode))) {
+        // Applied but unsaved, it would revert at the next boot while the
+        // admin was told it took. Leave it and report the request as failed.
+        LL_LOG_W(kTag, "node mode not saved; unchanged");
+        out.error = rerr::kBadRequest;
+    } else if (next_mode != mode) {
         node_mode::set(next_mode);
         emit_setting(Opcode::RADIO_GET_MODE);
         LL_LOG_I(kTag, "node mode=%u (remote)", static_cast<unsigned>(next_mode));
@@ -338,6 +345,9 @@ void set_lora(const pbx::ConfigSection& sec, const HandlerInput& in,
             map_share::set(next);
             emit_setting(Opcode::MAP_SHARE_GET);
             if (next.enabled && node_mode::can_transmit()) request_identity_beacon();
+        } else {
+            LL_LOG_W(kTag, "map share not saved; unchanged");
+            out.error = rerr::kBadRequest;
         }
     }
 
@@ -367,7 +377,11 @@ void set_device(const pbx::ConfigSection& sec, HandlerOutput& out) {
         return;
     }
     if (role != transport::lora::mac::role()) {
-        hal::storage::set_u8("ll.radio", "role", static_cast<uint8_t>(role));
+        if (!hal::storage::set_u8("ll.radio", "role", static_cast<uint8_t>(role))) {
+            LL_LOG_W(kTag, "role not saved; unchanged");
+            out.error = rerr::kBadRequest;
+            return;
+        }
         transport::lora::mac::set_role(role);
         emit_setting(Opcode::RADIO_GET_ROLE);
     }
@@ -427,6 +441,7 @@ void set_security(const pbx::ConfigSection& sec, const HandlerInput& in,
         out.error = rerr::kBadRequest;
         return;
     }
+    features::pki_keystore::refresh_pins();
     emit_admin_cfg();
 }
 

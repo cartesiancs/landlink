@@ -4,6 +4,7 @@
 #include <XPowersLib.h>
 
 #include "shared/config/board.h"
+#include "shared/util/battery_curve.h"
 #include "shared/util/log.h"
 
 // Board power. Three shapes:
@@ -193,6 +194,9 @@ bool init() {
     analogSetPinAttenuation(pins::kBattAdc,
                             static_cast<adc_attenuation_t>(pins::kBattAdcAtten));
     batt_divider_enable(false);
+    LL_LOG_I(kTag, "battery ADC GPIO%u Vbat=%u mV",
+             static_cast<unsigned>(pins::kBattAdc),
+             static_cast<unsigned>(read_batt_adc_mv()));
 #endif
 
 #if !LL_BOARD_HAS_PMU
@@ -276,11 +280,7 @@ uint16_t battery_mv() {
 }
 
 uint8_t battery_pct() {
-    const uint16_t mv = battery_mv();
-    if (mv == 0) return 0;
-    if (mv >= 4200) return 100;
-    if (mv <= 3300) return 0;
-    return static_cast<uint8_t>((mv - 3300) * 100 / (4200 - 3300));
+    return battery::percent_from_mv(battery_mv());
 }
 
 bool is_charging() {
@@ -314,6 +314,11 @@ bool is_battery_present() {
         return mv >= 2500 && mv <= 4500;
     }
     return false;
+}
+
+int16_t battery_discharge_ma() {
+    if (!s_ready || s_axp192 == nullptr) return -1;
+    return static_cast<int16_t>(s_axp192->getBattDischargeCurrent());
 }
 
 uint8_t charge_state_byte() {

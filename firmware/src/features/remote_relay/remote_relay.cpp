@@ -1,3 +1,9 @@
+// Compiled only with the remote relay on (LL_REMOTE_RELAY, build_info.h).
+// Without the guard the file was still built and linked while disabled,
+// and its globals (a WiFiClient) were constructed at every boot.
+#include "shared/config/build_info.h"
+#if LL_REMOTE_RELAY
+
 #include "features/remote_relay/remote_relay.h"
 
 #include <Arduino.h>
@@ -449,3 +455,5 @@ uint8_t relay_state() {
 }
 
 } // namespace landlink::features::remote
+
+#endif  // LL_REMOTE_RELAY

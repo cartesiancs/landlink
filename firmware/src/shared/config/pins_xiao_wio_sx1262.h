@@ -34,6 +34,16 @@ inline constexpr uint8_t  kGpsRx    = 0;
 inline constexpr uint8_t  kGpsTx    = 0;
 inline constexpr uint32_t kGpsBaud  = 0;
 
+// --- Battery sense: external 100k/100k divider on A0 (D0, GPIO1) ------------
+// The XIAO ESP32S3 has no battery sense circuit: BAT+ only reaches the charger
+// IC and the regulator, never a GPIO (Seeed wiki; upstream BATTERY_PIN -1).
+// The divider must be soldered by hand: BAT+ -> 100k -> A0 -> 100k -> GND.
+// Without it A0 floats and battery readings are meaningless. No PMU means the
+// VBUS and charging bits stay 0, and a cell on charge reads high.
+inline constexpr uint8_t kBattAdc         = 1;
+inline constexpr uint8_t kBattAdcAtten    = 3;      // ADC_11db
+inline constexpr float   kBattAdcMultiplier = 2.0f;
+
 // --- User I/O ---------------------------------------------------------------
 // LED on the Wio-SX1262 shield: GPIO48, active HIGH (LED_STATE_ON=1 upstream).
 inline constexpr uint8_t kStatusLed  = 48;

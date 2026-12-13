@@ -12,6 +12,7 @@
 #include "shared/util/log.h"
 #include "shared/util/tlv.h"
 #include "transport/ble/gatt_server.h"
+#include "transport/ble/log_gate.h"
 #include "transport/lora/mac.h"
 #include "transport/lora/sx1262_driver.h"
 
@@ -50,10 +51,14 @@ void emit_recv_event(uint8_t channel_index,
                      const uint8_t* text, size_t text_len,
                      bool pki_encrypted,
                      const ChatMeta& meta) {
-    const size_t cap = static_cast<size_t>(text_len > 200 ? 200 : text_len);
-    // Worst case: 6+6+6+3+3+3 header TLVs + 6 reply + 3 emoji + 202 text =
-    // 238 B. evt_queue caps entries at 240 B, so a max-length reply drops the
-    // RX_AGE_MS stamp the queue appends; the chat itself is never truncated.
+    // The host gets at most 200 bytes of text: worst case 6+6+6+3+3+3 header
+    // TLVs + 6 reply + 3 emoji + 202 text = 238 B, against the 240 B evt_queue
+    // entry (a max-length reply then drops the RX_AGE_MS stamp the queue
+    // appends). Our own sends are capped at 200 B (send_chat), but a stock
+    // Meshtastic node can send up to ~228 B, and those are cut here: at a
+    // character boundary, so the app never gets half a UTF-8 sequence.
+    const size_t cap = landlink::transport::ble::log_gate::utf8_clamp(
+        reinterpret_cast<const char*>(text), text_len > 200 ? 200 : text_len);
     uint8_t buf[240];
     landlink::TlvBuilder b(buf, sizeof(buf));
     b.put_u32(TlvTag::NODE_ID,        src);
@@ -99,13 +104,10 @@ bool send_chat_meshtastic(uint8_t channel_index,
     uint8_t frame[kMaxFrame];
     uint32_t assigned = 0;
     // Always request an ACK so the host can flip the message to "delivered".
-    // This intentionally departs from the upstream Meshtastic spec (which
-    // suppresses ACK for broadcasts to avoid on-air collisions). Our
-    // receivers spread their replies via the MAC's not-before deadline (see
-    // schedule_ack_with_kind), mirroring how Landlink mode handles the same
-    // problem. Real Meshtastic devices on the mesh ignore broadcast want_ack,
-    // so the worst case is a missing ACK for those peers — UX gracefully
-    // degrades.
+    // A unicast is ACKed by its recipient. Nobody ACKs a broadcast (our
+    // receivers do not either, see on_meshtastic_chat): its delivery shows as
+    // the implicit ACK, hearing a neighbour relay the frame
+    // (on_meshtastic_own_echo).
     const bool want_ack = true;
     // PkiMode::Prefer: chat text is the canonical PKI-eligible portnum. The
     // router auto-falls-back to channel PSK when the recipient is broadcast

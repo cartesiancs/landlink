@@ -5,8 +5,11 @@
 // audited primitives without depending on the pairing feature slice.
 //
 // The RNG is a long-lived `mbedtls_entropy + mbedtls_ctr_drbg` pair seeded
-// from the device's hardware entropy source on first use. Safe to call from
-// any task — the first init_rng() wins, subsequent ones are no-ops.
+// from the device's hardware entropy source by init_rng() at boot. The
+// Arduino-ESP32 mbedtls is built without MBEDTLS_THREADING_C, so the DRBG
+// has no lock of its own: every function here that touches it (keygen,
+// ECDH, which draws blinding values, and random_callback) takes one shared
+// lock. That makes them safe to call from any task, after init_rng().
 
 #include <cstddef>
 #include <cstdint>
@@ -20,8 +23,9 @@ namespace landlink::util::x25519 {
 // in setup(), before any task uses mbedtls.
 bool install_mbedtls_allocator();
 
-// Lazily initializes the shared CTR-DRBG. Returns false only if mbedtls
-// entropy seeding fails (very rare; treat as hardware fault).
+// Creates the RNG lock and seeds the shared CTR-DRBG. Call once in setup(),
+// before any task starts. Returns false only if mbedtls entropy seeding fails
+// (very rare; treat as hardware fault); later calls retry the seeding.
 bool init_rng();
 
 // Generates a fresh Curve25519 keypair using the shared RNG. priv/pub are

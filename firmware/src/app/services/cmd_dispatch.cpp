@@ -1,5 +1,8 @@
 #include "cmd_dispatch.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 #include <cstring>
 
 #include "app/fsm/fsm.h"
@@ -10,6 +13,7 @@
 #include "features/mesh_identity/mesh_identity.h"
 #include "features/ota/ota.h"
 #include "features/pki_identity/pki_identity.h"
+#include "features/pki_keystore/pki_keystore.h"
 #include "features/power_off/power_off.h"
 #include "features/power_off/power_off_plan.h"
 #include "features/remote_admin/admin_key_set.h"
@@ -53,6 +57,15 @@ namespace landlink::app::services {
 namespace {
 constexpr const char* kTag = "dispatch";
 
+// Commands arrive on several tasks: BLE writes on the NimBLE host task, USB
+// serial frames on serial_rx, and remote admin re-enters through
+// emit_setting(). The handlers and the feature state behind them (the wmesh
+// command slot, channel slots, NVS-backed settings) assume one command at a
+// time, so handle_cmd() holds this lock. Recursive because emit_setting() can
+// run from inside a handler.
+SemaphoreHandle_t s_cmd_mutex = nullptr;
+
+using landlink::proto::ErrorCode;
 using landlink::proto::Opcode;
 using landlink::proto::TlvTag;
 
@@ -66,6 +79,7 @@ bool get_tlv_str(landlink::TlvReader& r, TlvTag tag, char* out, size_t cap) {
 }
 
 void send_error(uint8_t seq, uint8_t err_code);
+void send_error(uint8_t seq, landlink::proto::ErrorCode code);
 
 // True while the Wi-Fi mesh owns the radio (home AP scan / connect refused).
 bool wifi_mesh_enabled() {
@@ -80,27 +94,41 @@ bool wifi_mesh_enabled() {
 void forward_to_wmesh(Opcode op, uint8_t seq, const uint8_t* payload, size_t len) {
 #if LL_WIFI_MESH
     if (!app::services::wmesh::post_cmd(op, seq, payload, len)) {
-        send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+        send_error(seq, ErrorCode::BUSY);
     }
 #else
     (void)op;
     (void)payload;
     (void)len;
-    send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+    send_error(seq, ErrorCode::BAD_STATE);
 #endif
 }
 
 void send_error(uint8_t seq, uint8_t err_code) {
-    const uint8_t payload[3] = { 0xF0, 0x01, err_code };
+    const uint8_t payload[3] = {
+        static_cast<uint8_t>(TlvTag::ERR_CODE), 0x01, err_code };
     transport::ble::notify_evt(landlink::proto::Opcode::ERROR, seq,
                                payload, sizeof(payload));
 }
 
+void send_error(uint8_t seq, ErrorCode code) {
+    send_error(seq, static_cast<uint8_t>(code));
+}
+
 // Runs on the LoRa TX task after a RADIO_SET_REGION re-tune. The result is
 // TLV-encoded, matching RADIO_GET_REGION, so the host parses both the same way.
+// The region is persisted here, once the radio runs it: storing it up front
+// meant a failed re-tune still switched bands at the next boot and
+// RADIO_GET_REGION reported a band the radio was not on.
 void on_region_applied(landlink::proto::Region region, uint8_t seq, bool ok) {
     if (!ok) {
-        send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::INTERNAL));
+        send_error(seq, ErrorCode::INTERNAL);
+        return;
+    }
+    if (!hal::storage::set_u8("ll.radio", "region", static_cast<uint8_t>(region))) {
+        LL_LOG_W(kTag, "region %u applied but not saved",
+                 static_cast<unsigned>(region));
+        send_error(seq, ErrorCode::STORAGE_FAIL);
         return;
     }
     uint8_t buf[3];
@@ -134,21 +162,32 @@ void send_preset_result(uint8_t seq, landlink::proto::ModemPreset preset) {
                                b.data(), b.size());
 }
 
-// Runs on the LoRa TX task after a RADIO_SET_PRESET re-tune.
+// Runs on the LoRa TX task after a RADIO_SET_PRESET re-tune. Persists the
+// preset only once the radio runs it (see on_region_applied).
 void on_preset_applied(landlink::proto::ModemPreset preset, uint8_t seq, bool ok) {
     if (!ok) {
-        send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::INTERNAL));
+        send_error(seq, ErrorCode::INTERNAL);
         return;
     }
     modem_preset::set(preset);
+    const bool saved =
+        hal::storage::set_u8("ll.radio", "preset", static_cast<uint8_t>(preset));
+    if (!saved) {
+        LL_LOG_W(kTag, "preset %u applied but not saved",
+                 static_cast<unsigned>(preset));
+    }
     // Stock nodes hash an unnamed primary with the preset name, so a primary
     // still named after the old preset follows the new one. Tell the host so
     // its channel list (and share links) match the device.
     if (mesh::channel::follow_preset()) {
-        const auto* slot0 = mesh::channel::get(0);
-        if (slot0 != nullptr) send_channel_slot(0, *slot0);
+        mesh::channel::Slot slot0;
+        if (mesh::channel::get(0, slot0)) send_channel_slot(0, slot0);
     }
-    send_preset_result(seq, preset);
+    if (saved) {
+        send_preset_result(seq, preset);
+    } else {
+        send_error(seq, ErrorCode::STORAGE_FAIL);
+    }
     LL_LOG_I(kTag, "modem preset=%s", modem_preset::get().name);
     // Introduce ourselves to the mesh on the new preset right away rather
     // than at the next 15 min beacon.
@@ -257,12 +296,12 @@ bool is_local_setter(Opcode op) {
 } // namespace
 
 void apply_region(landlink::proto::Region region) {
-    hal::storage::set_u8("ll.radio", "region", static_cast<uint8_t>(region));
+    // Persisted by on_region_applied once the radio runs it.
     transport::lora::request_region(region, 0, on_region_applied);
 }
 
 void apply_modem_preset(landlink::proto::ModemPreset preset) {
-    hal::storage::set_u8("ll.radio", "preset", static_cast<uint8_t>(preset));
+    // Persisted by on_preset_applied once the radio runs it.
     transport::lora::request_modem_preset(preset, 0, on_preset_applied);
 }
 
@@ -272,9 +311,9 @@ void emit_setting(Opcode get_op) {
 }
 
 void emit_channel(uint8_t index) {
-    const auto* slot = mesh::channel::get(index);
-    if (slot != nullptr) {
-        send_channel_slot(0, *slot);
+    mesh::channel::Slot slot;
+    if (mesh::channel::get(index, slot)) {
+        send_channel_slot(0, slot);
         return;
     }
     uint8_t buf[3];
@@ -285,8 +324,9 @@ void emit_channel(uint8_t index) {
 
 void emit_admin_cfg() { send_admin_cfg_result(0); }
 
-bool handle_cmd(Opcode op, uint8_t seq,
-                const uint8_t* payload, size_t payload_len) {
+namespace {
+bool dispatch_cmd(Opcode op, uint8_t seq,
+                  const uint8_t* payload, size_t payload_len) {
     landlink::TlvReader r(payload, payload_len);
 
     // A factory reset is erasing NVS, or a reboot or power off is about to
@@ -294,21 +334,21 @@ bool handle_cmd(Opcode op, uint8_t seq,
     // back or starts work that would be cut.
     if (features::factory_reset::pending() || features::reboot::pending() ||
         features::power_off::pending()) {
-        send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+        send_error(seq, ErrorCode::BUSY);
         return true;
     }
 
     // Managed mode (proto 10): settings only change over remote admin.
     if (features::remote_admin::admin_keys::managed() && is_local_setter(op)) {
         LL_LOG_W(kTag, "op=0x%02x refused: managed", static_cast<unsigned>(op));
-        send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::MANAGED));
+        send_error(seq, ErrorCode::MANAGED);
         return true;
     }
 
     switch (op) {
     case Opcode::WIFI_SCAN:
         if (wifi_mesh_enabled()) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+            send_error(seq, ErrorCode::BAD_STATE);
             return true;
         }
         features::wifi::request_scan(seq);
@@ -321,10 +361,21 @@ bool handle_cmd(Opcode op, uint8_t seq,
     case Opcode::WIFI_CONNECT: {
         char ssid[33] = { 0 };
         char psk[65]  = { 0 };
-        if (!get_tlv_str(r, TlvTag::WIFI_SSID, ssid, sizeof(ssid))) return false;
+        // An SSID is 1..32 bytes and a passphrase at most 64 (63 characters
+        // or a 64-digit hex key). get_tlv_str() would truncate a longer value
+        // silently, and a truncated password can never connect.
+        landlink::Tlv ssid_tlv, psk_tlv;
+        const bool has_psk = r.find(TlvTag::WIFI_PSK, psk_tlv);
+        if (!r.find(TlvTag::WIFI_SSID, ssid_tlv) || ssid_tlv.len == 0 ||
+            ssid_tlv.len > sizeof(ssid) - 1 ||
+            (has_psk && psk_tlv.len > sizeof(psk) - 1)) {
+            send_error(seq, ErrorCode::BAD_ARG);
+            return true;
+        }
+        get_tlv_str(r, TlvTag::WIFI_SSID, ssid, sizeof(ssid));
         get_tlv_str(r, TlvTag::WIFI_PSK, psk, sizeof(psk));
         if (wifi_mesh_enabled()) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+            send_error(seq, ErrorCode::BAD_STATE);
             return true;
         }
         features::wifi::request_connect(seq, ssid, psk);
@@ -390,7 +441,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
     case Opcode::REMOTE_GET_IDENTITY:
     case Opcode::REMOTE_COSIGN_ENROLL:
     case Opcode::REMOTE_SET_CONFIG:
-        send_error(seq, 0x02 /* BAD_STATE */);
+        send_error(seq, ErrorCode::BAD_STATE);
         return true;
 #endif
 
@@ -415,15 +466,14 @@ bool handle_cmd(Opcode op, uint8_t seq,
         landlink::Tlv t;
         if (!r.find(TlvTag::REGION, t) || t.len != 1 ||
             transport::lora::region_table::find(t.data[0]) == nullptr) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
-        hal::storage::set_u8("ll.radio", "region", t.data[0]);
         // Someone on site took over the radio: drop a pending remote revert.
         admin::on_local_radio_change();
         // Re-tune live instead of waiting for the next boot. The LoRa TX task
-        // applies it and answers with RADIO_REGION_RESULT once the radio is
-        // listening on the new band.
+        // applies it, saves it and answers with RADIO_REGION_RESULT once the
+        // radio is listening on the new band.
         transport::lora::request_region(
             static_cast<landlink::proto::Region>(t.data[0]), seq,
             on_region_applied);
@@ -456,13 +506,13 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // LongFast on the radio, so refuse it instead.
         if (def == nullptr ||
             !transport::lora::region_table::fits(region_def, def->bw_khz)) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
-        hal::storage::set_u8("ll.radio", "preset", t.data[0]);
         admin::on_local_radio_change();
-        // Re-tune live. The LoRa TX task applies it and answers with
-        // RADIO_PRESET_RESULT once the radio is listening on the new preset.
+        // Re-tune live. The LoRa TX task applies it, saves it and answers
+        // with RADIO_PRESET_RESULT once the radio is listening on the new
+        // preset.
         transport::lora::request_modem_preset(def->preset, seq,
                                               on_preset_applied);
         return true;
@@ -481,7 +531,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             !features::mesh_identity::set_owner(long_tlv.data, long_tlv.len,
                                                 short_tlv.data, short_tlv.len)) {
             LL_LOG_W(kTag, "OWNER_SET rejected");
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         send_owner_result(seq);
@@ -501,12 +551,17 @@ bool handle_cmd(Opcode op, uint8_t seq,
         landlink::Tlv t;
         if (!r.find(TlvTag::NODE_MODE, t) || t.len != 1 ||
             !node_mode::is_valid(t.data[0])) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const auto next = static_cast<node_mode::NodeMode>(t.data[0]);
         const bool was_silent = !node_mode::can_transmit();
-        hal::storage::set_u8("ll.radio", "mode", t.data[0]);
+        // Saved first: a mode that is not stored would silently revert at
+        // the next boot while the host was told it took.
+        if (!hal::storage::set_u8("ll.radio", "mode", t.data[0])) {
+            send_error(seq, ErrorCode::STORAGE_FAIL);
+            return true;
+        }
         // Every send/receive/relay gate reads this live, so the change takes
         // effect on the next frame without a reboot.
         node_mode::set(next);
@@ -529,7 +584,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             features::mesh_identity::get_position_source();
         position_source::Settings next = prev;
         const auto bad_arg = [seq]() {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
         };
 
         landlink::Tlv t;
@@ -565,7 +620,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!features::mesh_identity::set_position_source(next)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::STORAGE_FAIL));
+            send_error(seq, ErrorCode::STORAGE_FAIL);
             return true;
         }
         send_position_result(seq);
@@ -592,14 +647,14 @@ bool handle_cmd(Opcode op, uint8_t seq,
 
         landlink::Tlv t;
         if (!r.find(TlvTag::MAP_SHARE, t) || t.len != 1 || t.data[0] > 1) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         next.enabled = t.data[0] == 1;
         // Precision is optional: absent keeps the stored value.
         if (r.find(TlvTag::MAP_PRECISION, t)) {
             if (t.len != 1 || !map_share::is_valid_precision(t.data[0])) {
-                send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+                send_error(seq, ErrorCode::BAD_ARG);
                 return true;
             }
             next.precision = t.data[0];
@@ -608,7 +663,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         if (!hal::storage::set_u8("ll.radio", "map_share", next.enabled ? 1 : 0) ||
             !hal::storage::set_u8("ll.radio", "map_prec", next.precision)) {
             LL_LOG_W(kTag, "map share: NVS write failed");
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::STORAGE_FAIL));
+            send_error(seq, ErrorCode::STORAGE_FAIL);
             return true;
         }
         // The beacon reads this live, so the next NodeInfo / Position uses it.
@@ -640,18 +695,21 @@ bool handle_cmd(Opcode op, uint8_t seq,
     case Opcode::RADIO_SET_ROLE: {
         landlink::Tlv t;
         if (!r.find(TlvTag::ROLE, t) || t.len != 1) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const uint8_t requested = t.data[0];
         if (requested > 2) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
-        hal::storage::set_u8("ll.radio", "role", requested);
-        // Push to MAC immediately. The router cached cfg_.role at boot — it
-        // is only read at init, so live updates skip the router and go
-        // straight to the scheduler.
+        // Saved first, for the same reason as RADIO_SET_MODE.
+        if (!hal::storage::set_u8("ll.radio", "role", requested)) {
+            send_error(seq, ErrorCode::STORAGE_FAIL);
+            return true;
+        }
+        // The role only shapes the MAC's rebroadcast backoff, so the MAC is
+        // the one place it is pushed to.
         transport::lora::mac::set_role(
             static_cast<transport::lora::Role>(requested));
         uint8_t buf[3];
@@ -669,9 +727,12 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // (channel slot 0). Also persist the raw key under the legacy NVS
         // location so the next boot's registry migration picks it up if
         // slot 0 has been wiped.
-        hal::storage::set_wrapped("ll.net", "key", k.data, 32);
-        mesh::channel::add_or_update(0, "Primary", k.data, 32,
-                                     mesh::channel::RolePrimary);
+        (void)hal::storage::set_wrapped("ll.net", "key", k.data, 32);
+        if (!mesh::channel::add_or_update(0, "Primary", k.data, 32,
+                                          mesh::channel::RolePrimary)) {
+            send_error(seq, ErrorCode::STORAGE_FAIL);
+            return true;
+        }
         landlink::Tlv m;
         if (r.find(TlvTag::MESH_ID, m) && m.len == 2) {
             hal::storage::set_blob("ll.net", "mesh_id", m.data, 2);
@@ -702,22 +763,21 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // share URLs on reconnect (the phone's local cache gets the empty PSK
         // back and discards the real one).
         //
-        // Iterate directly via channel::get() rather than snapshotting into a
-        // Slot[8] on the stack: each Slot is ~120 bytes, so the array form
-        // overflowed the NimBLE host task stack (~3 KB) once the cmd handler
-        // also frame/tlv-buffered on the same frame.
+        // One slot copy at a time rather than a Slot[8] snapshot on the
+        // stack (about 100 B each), which this handler's tasks (NimBLE host,
+        // serial_rx) do not need to carry.
         for (uint8_t i = 0; i < mesh::channel::kMaxSlots; ++i) {
-            const auto* s = mesh::channel::get(i);
-            if (s == nullptr) continue;
+            mesh::channel::Slot s;
+            if (!mesh::channel::get(i, s)) continue;
             uint8_t buf[64];
             landlink::TlvBuilder b(buf, sizeof(buf));
-            b.put_u8(TlvTag::CHANNEL_INDEX, s->index);
+            b.put_u8(TlvTag::CHANNEL_INDEX, s.index);
             b.put(TlvTag::CHANNEL_NAME,
-                  reinterpret_cast<const uint8_t*>(s->name),
-                  static_cast<uint8_t>(std::strlen(s->name)));
-            b.put_u8(TlvTag::CHANNEL_ROLE, s->role);
-            b.put(TlvTag::CHANNEL_PSK, s->psk_raw,
-                  static_cast<uint8_t>(s->psk_raw_len));
+                  reinterpret_cast<const uint8_t*>(s.name),
+                  static_cast<uint8_t>(std::strlen(s.name)));
+            b.put_u8(TlvTag::CHANNEL_ROLE, s.role);
+            b.put(TlvTag::CHANNEL_PSK, s.psk_raw,
+                  static_cast<uint8_t>(s.psk_raw_len));
             transport::ble::notify_evt(Opcode::CHANNEL_LIST_RESULT, seq,
                                        b.data(), b.size());
         }
@@ -732,12 +792,12 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // first pairing).
         landlink::Tlv idx_tlv, name_tlv, psk_tlv, role_tlv;
         if (!r.find(TlvTag::CHANNEL_INDEX, idx_tlv) || idx_tlv.len != 1) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const uint8_t index = idx_tlv.data[0];
         if (index >= mesh::channel::kMaxSlots) {
-            send_error(seq, 0x01);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const char* name_ptr = "";
@@ -750,7 +810,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // BAD_ARG here gives the host a clearer signal.
         if (!r.find(TlvTag::CHANNEL_PSK, psk_tlv) ||
             (psk_tlv.len != 1 && psk_tlv.len != 16 && psk_tlv.len != 32)) {
-            send_error(seq, 0x01);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         uint8_t role = (index == 0)
@@ -771,13 +831,13 @@ bool handle_cmd(Opcode op, uint8_t seq,
 
         if (!mesh::channel::add_or_update(index, name_buf,
                                           psk_tlv.data, psk_tlv.len, role)) {
-            send_error(seq, 0x08 /* STORAGE_FAIL */);
+            send_error(seq, ErrorCode::STORAGE_FAIL);
             return true;
         }
         // Echo back the new slot so the host can refresh without a follow-up
         // CHANNEL_LIST.
-        const auto* slot = mesh::channel::get(index);
-        if (slot != nullptr) send_channel_slot(seq, *slot);
+        mesh::channel::Slot slot;
+        if (mesh::channel::get(index, slot)) send_channel_slot(seq, slot);
         return true;
     }
 
@@ -785,17 +845,17 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // See CHANNEL_SET above for the not-authed-gated rationale.
         landlink::Tlv idx_tlv;
         if (!r.find(TlvTag::CHANNEL_INDEX, idx_tlv) || idx_tlv.len != 1) {
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const uint8_t index = idx_tlv.data[0];
         if (index == 0 || index >= mesh::channel::kMaxSlots) {
             // Primary is mandatory; anything out of range is a bad request.
-            send_error(seq, 0x01);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         if (!mesh::channel::remove(index)) {
-            send_error(seq, 0x04 /* NOT_FOUND */);
+            send_error(seq, ErrorCode::NOT_FOUND);
             return true;
         }
         // Bare CHANNEL_INDEX in CHANNEL_RESULT signals deletion to the host.
@@ -812,7 +872,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // A media upload or a radio switch would compete with the image
         // writes and the BLE link while a firmware update is running.
         if (features::ota::active()) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
             return true;
         }
         forward_to_wmesh(op, seq, payload, payload_len);
@@ -831,7 +891,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         // Receive-only nodes never transmit, on either link. Answer clearly
         // instead of letting the send vanish in a gated queue.
         if (!node_mode::can_transmit()) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+            send_error(seq, ErrorCode::BAD_STATE);
             return true;
         }
         landlink::Tlv kind, text, dst_tlv, ch_tlv, transport_tlv, reply_tlv, emoji_tlv;
@@ -844,15 +904,15 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!r.find(TlvTag::KIND, kind) || kind.len != 1 ||
-            kind.data[0] != 0x01 /* MeshKind::CHAT_TEXT */) {
+            kind.data[0] != static_cast<uint8_t>(landlink::proto::MeshKind::CHAT_TEXT)) {
             LL_LOG_W(kTag, "MESH_SEND bad KIND");
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         if (!r.find(TlvTag::CHAT_TEXT, text) ||
             text.len < 1 || text.len > 200) {
             LL_LOG_W(kTag, "MESH_SEND bad CHAT_TEXT len=%u", text.len);
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         uint32_t dst = mesh::meshtastic::kBroadcastAddr;
@@ -872,13 +932,13 @@ bool handle_cmd(Opcode op, uint8_t seq,
         if (channel_index >= mesh::channel::kMaxSlots) {
             LL_LOG_W(kTag, "MESH_SEND bad channel %u",
                      static_cast<unsigned>(channel_index));
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
-        if (mesh::channel::get(channel_index) == nullptr) {
+        if (!mesh::channel::occupied(channel_index)) {
             LL_LOG_W(kTag, "MESH_SEND channel %u empty",
                      static_cast<unsigned>(channel_index));
-            send_error(seq, 0x04 /* NOT_FOUND */);
+            send_error(seq, ErrorCode::NOT_FOUND);
             return true;
         }
         // Meshtastic Data.reply_id / Data.emoji (proto 6+). Absent on hosts
@@ -896,7 +956,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         if (meta.emoji && meta.reply_id == 0) {
             // A reaction without a target means nothing to any client.
             LL_LOG_W(kTag, "MESH_SEND CHAT_EMOJI without CHAT_REPLY_TO");
-            send_error(seq, 0x01 /* BAD_ARG */);
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         LL_LOG_I(kTag, "MESH_SEND ch=%u dst=%08x len=%u reply=%u emoji=%d",
@@ -911,7 +971,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             &assigned_pkt_id, meta);
         if (!ok) {
             LL_LOG_W(kTag, "MESH_SEND send_chat failed");
-            send_error(seq, 0x05 /* BUSY */);
+            send_error(seq, ErrorCode::BUSY);
             return true;
         }
         // Surface the assigned pkt_id so the host can correlate ACKs and
@@ -921,7 +981,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
         if (assigned_pkt_id != 0) {
             uint8_t buf[16];
             landlink::TlvBuilder b(buf, sizeof(buf));
-            b.put_u8 (TlvTag::KIND,       0x01 /* MeshKind::CHAT_TEXT */);
+            b.put_u8 (TlvTag::KIND,       static_cast<uint8_t>(landlink::proto::MeshKind::CHAT_TEXT));
             b.put_u32(TlvTag::ACK_PKT_ID, assigned_pkt_id);
             transport::ble::notify_evt(Opcode::MESH_SEND_RESULT, seq,
                                        b.data(), b.size());
@@ -955,7 +1015,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!fr::schedule(seq, true)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
         }
         return true;
     }
@@ -985,7 +1045,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!rb::schedule(seq)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
         }
         return true;
     }
@@ -1018,7 +1078,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             return true;
         }
         if (!po::schedule(seq)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
         }
         return true;
     }
@@ -1030,7 +1090,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
     // from BLE too; serial and the relay get BAD_STATE.
     case Opcode::OTA_BEGIN: {
         if (!transport::ble::cmd_from_ble()) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+            send_error(seq, ErrorCode::BAD_STATE);
             return true;
         }
         landlink::Tlv tsz, tsha, tsig, ttarget, tver;
@@ -1039,7 +1099,7 @@ bool handle_cmd(Opcode op, uint8_t seq,
             !r.find(TlvTag::OTA_SIG_ED25519, tsig) || tsig.len != 64 ||
             !r.find(TlvTag::OTA_TARGET,      ttarget) || ttarget.len == 0 ||
             !r.find(TlvTag::OTA_VERSION,     tver) || tver.len == 0) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         features::ota::BeginRequest req;
@@ -1055,20 +1115,20 @@ bool handle_cmd(Opcode op, uint8_t seq,
         req.version     = reinterpret_cast<const char*>(tver.data);
         req.version_len = tver.len;
         if (!features::ota::post_begin(req)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
         }
         return true;
     }
 
     case Opcode::OTA_COMMIT:
         if (!features::ota::post_commit(seq)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
         }
         return true;
 
     case Opcode::OTA_ABORT:
         if (!features::ota::post_abort(seq)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
         }
         return true;
 
@@ -1078,13 +1138,13 @@ bool handle_cmd(Opcode op, uint8_t seq,
         landlink::Tlv dst_tlv, pb_tlv, pub_tlv;
         if (!r.find(TlvTag::NODE_DST, dst_tlv) || dst_tlv.len != 4 ||
             !r.find(TlvTag::ADMIN_PAYLOAD, pb_tlv) || pb_tlv.len == 0) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         const uint8_t* pub = nullptr;
         if (r.find(TlvTag::PUBKEY_X25519, pub_tlv)) {
             if (pub_tlv.len != 32) {
-                send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+                send_error(seq, ErrorCode::BAD_ARG);
                 return true;
             }
             pub = pub_tlv.data;
@@ -1104,16 +1164,16 @@ bool handle_cmd(Opcode op, uint8_t seq,
             break;
         }
         case admin::SendResult::BadArg:
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
             break;
         case admin::SendResult::NoKey:
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::PEER_UNREACHABLE));
+            send_error(seq, ErrorCode::PEER_UNREACHABLE);
             break;
         case admin::SendResult::NotAllowed:
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_STATE));
+            send_error(seq, ErrorCode::BAD_STATE);
             break;
         case admin::SendResult::Failed:
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BUSY));
+            send_error(seq, ErrorCode::BUSY);
             break;
         }
         return true;
@@ -1132,14 +1192,14 @@ bool handle_cmd(Opcode op, uint8_t seq,
         landlink::Tlv t;
         if (r.find(TlvTag::ADMIN_KEYS, t)) {
             if (!ra::parse_keys(t.data, t.len, next)) {
-                send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+                send_error(seq, ErrorCode::BAD_ARG);
                 return true;
             }
             any = true;
         }
         if (r.find(TlvTag::ADMIN_MANAGED, t)) {
             if (t.len != 1 || t.data[0] > 1) {
-                send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+                send_error(seq, ErrorCode::BAD_ARG);
                 return true;
             }
             next.managed = t.data[0] == 1;
@@ -1147,13 +1207,14 @@ bool handle_cmd(Opcode op, uint8_t seq,
         }
         // Nothing to set, or managed mode without a way back in.
         if (!any || !ra::is_consistent(next)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::BAD_ARG));
+            send_error(seq, ErrorCode::BAD_ARG);
             return true;
         }
         if (!ra::admin_keys::set(next)) {
-            send_error(seq, static_cast<uint8_t>(landlink::proto::ErrorCode::STORAGE_FAIL));
+            send_error(seq, ErrorCode::STORAGE_FAIL);
             return true;
         }
+        features::pki_keystore::refresh_pins();
         send_admin_cfg_result(seq);
         return true;
     }
@@ -1162,6 +1223,20 @@ bool handle_cmd(Opcode op, uint8_t seq,
         LL_LOG_W(kTag, "unhandled op=0x%02x", static_cast<unsigned>(op));
         return false;
     }
+}
+} // namespace
+
+void init_cmd_dispatch() {
+    if (s_cmd_mutex == nullptr) s_cmd_mutex = xSemaphoreCreateRecursiveMutex();
+}
+
+bool handle_cmd(Opcode op, uint8_t seq,
+                const uint8_t* payload, size_t payload_len) {
+    const bool locked = s_cmd_mutex != nullptr &&
+                        xSemaphoreTakeRecursive(s_cmd_mutex, portMAX_DELAY) == pdTRUE;
+    const bool handled = dispatch_cmd(op, seq, payload, payload_len);
+    if (locked) xSemaphoreGiveRecursive(s_cmd_mutex);
+    return handled;
 }
 
 bool handle_ota_chunk(const uint8_t* chunk, size_t len) {

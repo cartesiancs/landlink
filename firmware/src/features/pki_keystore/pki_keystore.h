@@ -1,6 +1,7 @@
 #pragma once
 
-// LRU cache of peer node_id → X25519 public_key, populated by NodeInfo RX.
+// LRU cache of peer node_id → X25519 public_key, filled by NodeInfo RX
+// (first key wins, see key_policy.h), PKI frames and the app.
 // Sized for ~32 peers; LRU eviction beyond that. The hot path (DM RX/TX)
 // reads via lookup() which is O(N) linear scan but N is tiny.
 //
@@ -14,10 +15,14 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "features/pki_keystore/key_policy.h"
+
 namespace landlink::features::pki_keystore {
 
 constexpr size_t kKeyLen   = 32;
 constexpr size_t kCapacity = 32;
+
+using policy::KeySource;
 
 // One-time init: load cached entries from NVS. Idempotent; safe to call
 // multiple times. Must be called after hal::storage::init() during boot,
@@ -25,26 +30,27 @@ constexpr size_t kCapacity = 32;
 void init();
 
 // Keys for which the predicate returns true are PINNED: record() never
-// replaces such a stored key with a different one (it returns false). Remote
-// admin pins its admin keys so a forged NodeInfo cannot displace them.
+// replaces such a stored key with a different one (it returns false), and
+// LRU eviction takes unpinned entries first. Remote admin pins its admin
+// keys so a forged NodeInfo, or a flood of them, cannot displace them.
 using PinPredicate = bool (*)(const uint8_t pub[kKeyLen]);
 void set_pin_predicate(PinPredicate pred);
 
-// Stores (or refreshes) a peer's public_key. node_id 0 is rejected.
-// Returns false on invalid input (zero node, wrong length). Marks the cache
-// dirty; the next flush_pending() call within the flush interval will write
-// to NVS.
-bool record(uint32_t node_id, const uint8_t pub[kKeyLen]);
+// Re-evaluates the pin predicate for every cached key. Call after setting
+// the predicate and whenever the set of pinned keys changes.
+void refresh_pins();
+
+// Stores (or refreshes) a peer's public_key. Whether it may replace a
+// different cached key depends on `source` (see key_policy.h: a broadcast
+// NodeInfo never does, and a pinned key is never replaced). Returns true when
+// the cache now holds `pub` for node_id, false on invalid input (node 0) or
+// when the update was refused. Marks the cache dirty; the next
+// flush_pending() call within the flush interval will write to NVS.
+bool record(uint32_t node_id, const uint8_t pub[kKeyLen], KeySource source);
 
 // Fills out[] with the cached public key for node_id. Returns false if
 // we have not heard a NodeInfo from this peer carrying a public_key.
 bool lookup(uint32_t node_id, uint8_t out[kKeyLen]);
-
-// Removes a peer entry. Useful for tests and manual key invalidation.
-bool forget(uint32_t node_id);
-
-// Reset all entries (RAM + NVS). Called from reset-app-data flows.
-void clear();
 
 // Diagnostic counters.
 size_t size();

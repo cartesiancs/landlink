@@ -24,7 +24,7 @@ void init(const InitContext& ctx);
 // Radio measurements of the frame being handled.
 struct RxMetrics {
     int16_t rssi_dbm   = 0;
-    int8_t  snr_db_x10 = 0;
+    int16_t snr_db_x10 = 0;  // dB*10, see shared/util/snr.h
 };
 
 // RX entry point, called by lora_rx_task with each polled frame. `metrics`

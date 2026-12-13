@@ -28,7 +28,7 @@ using landlink::proto::Region;
 struct RxReport {
     size_t   len;
     int16_t  rssi_dbm;
-    int8_t   snr_db_x10;
+    int16_t  snr_db_x10;  // dB*10, see shared/util/snr.h
 };
 
 struct LoraPreset {
@@ -52,11 +52,6 @@ bool init(Region r, ModemPreset p);
 // Live re-tune. Drains pending TX, drops in-flight RX, then re-arms the radio
 // with the supplied preset.
 bool reconfigure(const LoraPreset& p);
-
-// Re-tune to the given region, keeping the active modem preset. Must run on
-// the LoRa TX task (it touches the radio over SPI); other contexts go through
-// request_region().
-bool set_region(Region r);
 
 // Called on the LoRa TX task once a requested region change has been applied
 // (ok = true) or has failed to re-arm the radio (ok = false). `seq` is the

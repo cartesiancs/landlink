@@ -28,7 +28,6 @@ using mac_math::kSnrMaxDb;
 using mac_math::RoleClass;
 
 // FreeRTOS-only constants stay here.
-constexpr uint32_t kTxWatchdogMs        = 60000;
 constexpr size_t   kQueueDepth          = 16;
 constexpr uint32_t kPreambleDebounceMul = 2;
 
@@ -52,15 +51,15 @@ bool     s_preset_ready     = false;
 Role     s_role             = Role::Client;
 
 // ---- State machine ---------------------------------------------------------
+// Transmitting is not a state: tick() runs driver::transmit_sync() to the
+// end before it returns. A radio that never finishes is bounded inside the
+// driver (wait_dio1) and backed by the task watchdog lora_tx subscribes to.
 enum class State : uint8_t {
     Idle,
     Backoff,
-    Tx,         // entered just before driver::transmit_sync is called
 };
 
 State     s_state                = State::Idle;
-uint32_t  s_tx_started_at_ms     = 0;   // millis() when transmit_sync was invoked
-uint32_t  s_watchdog_logged_at   = 0;   // suppress repeat logs
 
 // ---- Utility ---------------------------------------------------------------
 // Rejection-sampled uniform in [0, n). n must be >= 1.
@@ -82,7 +81,7 @@ uint32_t delay_originated_ms() {
     return uniform_lt(1u << cw) * s_slot_time_ms;
 }
 
-uint32_t delay_weighted_ms(int8_t snr_db_x10) {
+uint32_t delay_weighted_ms(int16_t snr_db_x10) {
     const uint8_t cw = mac_math::cw_size_from_snr(
         static_cast<float>(snr_db_x10) / 10.0f);
     if (role_class() == RoleClass::Relay) {
@@ -92,7 +91,7 @@ uint32_t delay_weighted_ms(int8_t snr_db_x10) {
          + uniform_lt(1u << cw) * s_slot_time_ms;
 }
 
-uint32_t delay_weighted_worst_ms(int8_t snr_db_x10) {
+uint32_t delay_weighted_worst_ms(int16_t snr_db_x10) {
     const uint8_t cw = mac_math::cw_size_from_snr(
         static_cast<float>(snr_db_x10) / 10.0f);
     return mac_math::weighted_worst_ms(cw, s_slot_time_ms);
@@ -182,29 +181,6 @@ void reroll_head_after_busy(uint32_t now) {
     queue_give_mtx();
 }
 
-// ---- Watchdog --------------------------------------------------------------
-// transmit_sync is synchronous on lora_tx_task, so s_tx_started_at_ms is set
-// just before the call and cleared the moment it returns — both happen in
-// the SAME tick on the SAME task. A true mid-transmit deadlock (e.g. wedged
-// SPI bus, lost DIO1 IRQ) blocks the entire task; the FreeRTOS task
-// watchdog timer catches that case automatically and triggers a panic
-// reboot. Our software watchdog can therefore only fire if transmit_sync
-// somehow returned after >60s, which RadioLib's own timeout (5 + 5*airtime
-// ms) precludes in practice. We keep the check as a belt-and-suspenders
-// trip wire: if it ever fires, it means our timing model is wrong.
-void watchdog_check(uint32_t now) {
-    if (s_tx_started_at_ms == 0) return;
-    const uint32_t elapsed = now - s_tx_started_at_ms;
-    if (elapsed >= kTxWatchdogMs && s_watchdog_logged_at != s_tx_started_at_ms) {
-        LL_LOG_E(kTag, "TX watchdog: last transmit took %ums (>= %ums) — restarting",
-                 static_cast<unsigned>(elapsed),
-                 static_cast<unsigned>(kTxWatchdogMs));
-        s_watchdog_logged_at = s_tx_started_at_ms;
-        delay(50);  // flush log
-        esp_restart();
-    }
-}
-
 } // namespace
 
 // ===========================================================================
@@ -216,8 +192,6 @@ void init() {
     s_queue_len          = 0;
     s_next_seq           = 0;
     s_state              = State::Idle;
-    s_tx_started_at_ms   = 0;
-    s_watchdog_logged_at = 0;
 }
 
 void on_preset_change(const LoraPreset& p) {
@@ -234,6 +208,21 @@ void on_preset_change(const LoraPreset& p) {
              static_cast<unsigned>(p.cr),
              static_cast<unsigned>(s_slot_time_ms),
              static_cast<unsigned>(s_max_packet_ms));
+}
+
+void on_retune() {
+    // Runs on lora_tx (reconfigure() is driven from tx_tick), so the state
+    // machine is ours; the queue is shared with every enqueue() caller and
+    // is only touched under its mutex. Queued frames stay: a Meshtastic
+    // frame does not depend on the modem settings, so a chat or ACK queued
+    // just before a region or preset change goes out on the new ones instead
+    // of vanishing. Their backoff deadlines used the old slot time; clearing
+    // them makes tick() schedule them afresh.
+    if (queue_take_mtx(portMAX_DELAY)) {
+        for (size_t i = 0; i < s_queue_len; ++i) s_queue[i].tx_after_ms = 0;
+        queue_give_mtx();
+    }
+    s_state = State::Idle;
 }
 
 void set_role(Role r) {
@@ -315,8 +304,6 @@ void tick() {
         }
     }
     const uint32_t now = millis();
-
-    watchdog_check(now);
 
     switch (s_state) {
     case State::Idle: {
@@ -422,8 +409,6 @@ void tick() {
         // got for free by calling startReceive() between CAD and TX.
         driver::clear_rx_irq_flag();
 
-        s_tx_started_at_ms  = now;
-        s_state             = State::Tx;
         uint32_t airtime_ms = 0;
         const bool tx_ok    = driver::transmit_sync(to_send.bytes, to_send.len,
                                                     &airtime_ms);
@@ -438,21 +423,12 @@ void tick() {
         // re-arming RX so a stray drain_rx wake does not bounce.
         driver::clear_rx_irq_flag();
         (void)driver::start_receive();
-        s_tx_started_at_ms = 0;
-        s_state            = State::Idle;
-        break;
-    }
-
-    case State::Tx:
-        // Synchronous transmit returns before tick re-enters; this state is
-        // observable only if tick is preempted mid-transition, which is fine
-        // (next tick falls through to Idle below).
         s_state = State::Idle;
         break;
     }
+    }
 }
 
-uint32_t slot_time_ms()        { return s_slot_time_ms; }
 float    channel_util_percent(){ return airtime::channel_util_percent(); }
 
 size_t queue_depth() {

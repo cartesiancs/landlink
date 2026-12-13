@@ -12,6 +12,7 @@
 #include "mesh/wifi/air.h"
 #include "mesh/wifi/frame.h"
 #include "shared/config/node_mode.h"
+#include "shared/protocol/tlv_tags.h"
 #include "shared/util/log.h"
 #include "transport/ble/gatt_server.h"
 #include "transport/espnow/espnow_link.h"
@@ -98,7 +99,7 @@ void dispatch_cmd(const Event& ev) {
         // allows. Reject new uploads up front instead of letting them stall.
         if (op == proto::Opcode::MEDIA_UP_BEGIN && !node_mode::can_relay()) {
             const uint8_t err[3] = {
-                0xF0, 0x01,
+                static_cast<uint8_t>(proto::TlvTag::ERR_CODE), 0x01,
                 static_cast<uint8_t>(proto::ErrorCode::BAD_STATE) };
             transport::ble::notify_evt(proto::Opcode::ERROR, ev.seq,
                                        err, sizeof(err));
@@ -165,8 +166,9 @@ void spawn_task() {
 
 bool post_cmd(proto::Opcode op, uint8_t seq, const uint8_t* payload, size_t len) {
     if (s_queue == nullptr || len > transport::espnow::kMaxPayload) return false;
-    // WHY static + single producer: commands only arrive on the NimBLE host
-    // task (or the relay task, which is compiled out), never concurrently.
+    // WHY static: Event is ~260 B. Commands arrive on the NimBLE host task
+    // and on serial_rx, but only through handle_cmd(), which holds the
+    // command lock (cmd_dispatch.cpp), so one caller fills this at a time.
     static Event ev;
     ev.kind = Kind::Cmd;
     ev.op = static_cast<uint8_t>(op);

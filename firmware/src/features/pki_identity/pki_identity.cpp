@@ -85,11 +85,4 @@ bool private_key(uint8_t out[kKeyLen]) {
     return true;
 }
 
-bool rotate() {
-    if (!generate_and_persist()) return false;
-    s_ready = true;
-    LL_LOG_I(kTag, "rotated pki keypair");
-    return true;
-}
-
 } // namespace landlink::features::pki_identity

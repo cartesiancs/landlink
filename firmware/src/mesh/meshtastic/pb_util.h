@@ -78,11 +78,17 @@ inline bool put_string_field(uint8_t* out, size_t out_cap, size_t& off,
                            reinterpret_cast<const uint8_t*>(s), n);
 }
 
+// Largest legal protobuf field number (2^29 - 1).
+inline constexpr uint64_t kMaxFieldNumber = 0x1FFFFFFFu;
+
 inline bool read_varint(const uint8_t* buf, size_t buf_len, size_t& off, uint64_t& v) {
     v = 0;
     unsigned shift = 0;
     while (off < buf_len) {
         const uint8_t b = buf[off++];
+        // The 10th byte holds bit 63 only. Anything more would be silently
+        // shifted out, so a longer encoding is malformed, as in nanopb.
+        if (shift == 63 && (b & 0x7e) != 0) return false;
         v |= static_cast<uint64_t>(b & 0x7f) << shift;
         if ((b & 0x80) == 0) return true;
         shift += 7;
@@ -91,8 +97,38 @@ inline bool read_varint(const uint8_t* buf, size_t buf_len, size_t& off, uint64_
     return false;
 }
 
+// Reads a field key. Field 0 and numbers past kMaxFieldNumber are malformed;
+// without the upper bound a huge key would alias a small field number once
+// truncated to 32 bits.
+inline bool read_key(const uint8_t* buf, size_t buf_len, size_t& off,
+                     uint32_t& field, uint8_t& wire) {
+    uint64_t key;
+    if (!read_varint(buf, buf_len, off, key)) return false;
+    const uint64_t number = key >> 3;
+    if (number == 0 || number > kMaxFieldNumber) return false;
+    field = static_cast<uint32_t>(number);
+    wire  = static_cast<uint8_t>(key & 0x7);
+    return true;
+}
+
+// Reads a length-delimited value at `off` (length prefix + bytes) and
+// returns a view into `buf`. The bound is checked as `len > buf_len - off`,
+// never `off + len > buf_len`: the length comes off the air and can be up to
+// 2^64 - 1, so the sum can wrap past zero, pass the check, and send `off`
+// back to the start of the buffer (an endless parse loop).
+inline bool read_len_delim(const uint8_t* buf, size_t buf_len, size_t& off,
+                           const uint8_t*& data, size_t& len) {
+    uint64_t n;
+    if (!read_varint(buf, buf_len, off, n)) return false;
+    if (off > buf_len || n > buf_len - off) return false;
+    data = buf + off;
+    len  = static_cast<size_t>(n);
+    off += len;
+    return true;
+}
+
 inline bool read_fixed32(const uint8_t* buf, size_t buf_len, size_t& off, uint32_t& v) {
-    if (off + 4 > buf_len) return false;
+    if (off > buf_len || buf_len - off < 4) return false;
     v = static_cast<uint32_t>(buf[off])
       | (static_cast<uint32_t>(buf[off + 1]) << 8)
       | (static_cast<uint32_t>(buf[off + 2]) << 16)
@@ -108,18 +144,16 @@ inline bool skip_field(const uint8_t* buf, size_t buf_len, size_t& off, uint8_t 
         return read_varint(buf, buf_len, off, tmp);
     }
     case kWireFixed64:
-        if (off + 8 > buf_len) return false;
+        if (off > buf_len || buf_len - off < 8) return false;
         off += 8;
         return true;
     case kWireLenDelim: {
-        uint64_t len;
-        if (!read_varint(buf, buf_len, off, len)) return false;
-        if (len > buf_len - off) return false;
-        off += static_cast<size_t>(len);
-        return true;
+        const uint8_t* data = nullptr;
+        size_t         len  = 0;
+        return read_len_delim(buf, buf_len, off, data, len);
     }
     case kWireFixed32:
-        if (off + 4 > buf_len) return false;
+        if (off > buf_len || buf_len - off < 4) return false;
         off += 4;
         return true;
     default:
@@ -144,12 +178,8 @@ inline bool next_field(const uint8_t* buf, size_t buf_len, size_t& off,
                        Field& f, bool& error) {
     error = false;
     if (off >= buf_len) return false;
-    uint64_t key;
-    if (!read_varint(buf, buf_len, off, key)) { error = true; return false; }
     f = Field{};
-    f.number = static_cast<uint32_t>(key >> 3);
-    f.wire   = static_cast<uint8_t>(key & 0x7);
-    if (f.number == 0) { error = true; return false; }
+    if (!read_key(buf, buf_len, off, f.number, f.wire)) { error = true; return false; }
     switch (f.wire) {
     case kWireVarint:
         if (!read_varint(buf, buf_len, off, f.varint)) { error = true; return false; }
@@ -157,19 +187,11 @@ inline bool next_field(const uint8_t* buf, size_t buf_len, size_t& off,
     case kWireFixed32:
         if (!read_fixed32(buf, buf_len, off, f.fixed32)) { error = true; return false; }
         return true;
-    case kWireLenDelim: {
-        uint64_t len;
-        if (!read_varint(buf, buf_len, off, len) || len > buf_len - off) {
-            error = true;
-            return false;
-        }
-        f.data = buf + off;
-        f.len  = static_cast<size_t>(len);
-        off += f.len;
+    case kWireLenDelim:
+        if (!read_len_delim(buf, buf_len, off, f.data, f.len)) { error = true; return false; }
         return true;
-    }
     case kWireFixed64:
-        if (off + 8 > buf_len) { error = true; return false; }
+        if (buf_len - off < 8) { error = true; return false; }
         off += 8;
         return true;
     default:

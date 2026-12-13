@@ -61,14 +61,6 @@ bool init() {
     return true;
 }
 
-bool available() {
-    return s_part != nullptr;
-}
-
-uint32_t capacity() {
-    return s_part == nullptr ? 0 : s_alloc.capacity();
-}
-
 bool alloc_tx(uint32_t size, uint32_t& base) {
     if (s_part == nullptr) return false;
     RegionAlloc::Region r;

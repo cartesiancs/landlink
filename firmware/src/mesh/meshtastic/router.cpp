@@ -94,8 +94,8 @@ size_t MeshtasticRouter::originate_locked(uint8_t channel_index,
         LL_LOG_W(kTag, "originate_data[pki]: broadcast cannot be PKI");
         return 0;
     }
-    const channel::Slot* slot = channel::get(channel_index);
-    if (slot == nullptr) {
+    channel::Crypto slot;
+    if (!channel::get_crypto(channel_index, slot)) {
         LL_LOG_W(kTag, "originate_data: channel %u empty",
                  static_cast<unsigned>(channel_index));
         return 0;
@@ -167,12 +167,12 @@ size_t MeshtasticRouter::originate_locked(uint8_t channel_index,
         return 0;
     }
 
-    h.channel = slot->mt_hash;
+    h.channel = slot.mt_hash;
     if (!pack_header(h, out, out_cap)) return 0;
 
     uint8_t* ct = out + kHeaderLen;
     std::memcpy(ct, data_pb, data_pb_len);
-    if (!crypt(slot->key, h.pkt_id, h.src, ct, data_pb_len)) {
+    if (!crypt(slot.key, h.pkt_id, h.src, ct, data_pb_len)) {
         LL_LOG_W(kTag, "originate_data: crypt failed");
         return 0;
     }
@@ -205,17 +205,29 @@ void MeshtasticRouter::on_rx(const uint8_t* frame, size_t frame_len,
     uint32_t self_id      = 0;
 
     {
-        // Decrypt + dedup under the router lock; callbacks and the sink run
+        // Dedup + decrypt under the router lock; callbacks and the sink run
         // after it is released, since they may originate frames themselves.
         Lock lock(mtx_);
         self_id = cfg_.self_id;
+
+        // Dedup before any decryption, as upstream does (wasSeenRecently):
+        // every relayed copy of a frame used to cost a full trial decrypt,
+        // up to four X25519 operations for a PKI frame to us, and spent the
+        // remote-admin key-trial budget. Our own frames relayed back skip it:
+        // they are the implicit ACK and are decoded below for their channel.
+        if (h.src == self_id) {
+            own_echo = true;
+        } else {
+            is_duplicate = dedup_.seen_or_insert(h.src, h.pkt_id);
+        }
 
         // PKI dispatch: channel byte 0 + unicast addressed to us + we own a
         // keypair -> trial decrypt with AES-CCM-8, first with the sender's
         // cached key, then (remote admin) with the admin keys. Auth failure
         // is silent drop (do not fall back to PSK for these candidates:
         // channel byte 0 is unambiguous on the wire in practice).
-        if (h.channel == kPkiChannelMarker
+        if (!is_duplicate
+            && h.channel == kPkiChannelMarker
             && h.dst != kBroadcastAddr
             && h.dst == cfg_.self_id
             && ct_len >= crypto::kPkiWireOverhead) {
@@ -253,7 +265,9 @@ void MeshtasticRouter::on_rx(const uint8_t* frame, size_t frame_len,
                                         sizeof(ctx.sender_pub));
                             // The sender proved it holds this key: cache it
                             // so replies to it can be PKI-encrypted.
-                            (void)features::pki_keystore::record(h.src, candidates[i]);
+                            (void)features::pki_keystore::record(
+                                h.src, candidates[i],
+                                features::pki_keystore::KeySource::Proven);
                         }
                     }
                 }
@@ -271,13 +285,13 @@ void MeshtasticRouter::on_rx(const uint8_t* frame, size_t frame_len,
         // each in order. The Data protobuf decode succeeding is a strong
         // oracle: random AES-CTR output almost never produces a well-formed
         // Data message. Skip when PKI already matched.
-        if (!matched) {
+        if (!matched && !is_duplicate) {
             for (uint8_t i = 0; i < channel::kMaxSlots; ++i) {
-                const channel::Slot* slot = channel::get(i);
-                if (slot == nullptr) continue;
-                if (slot->mt_hash != h.channel) continue;
+                channel::Crypto slot;
+                if (!channel::get_crypto(i, slot)) continue;
+                if (slot.mt_hash != h.channel) continue;
                 std::memcpy(plain, frame + kHeaderLen, ct_len);
-                if (!crypt(slot->key, h.pkt_id, h.src, plain, ct_len)) continue;
+                if (!crypt(slot.key, h.pkt_id, h.src, plain, ct_len)) continue;
                 DataMessage candidate;
                 if (!decode_data(plain, ct_len, candidate)) continue;
                 data          = candidate;
@@ -285,11 +299,6 @@ void MeshtasticRouter::on_rx(const uint8_t* frame, size_t frame_len,
                 matched       = true;
                 break;
             }
-        }
-        if (h.src == cfg_.self_id) {
-            own_echo = true;
-        } else {
-            is_duplicate = dedup_.seen_or_insert(h.src, h.pkt_id);
         }
     }
 

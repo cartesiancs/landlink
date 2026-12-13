@@ -11,13 +11,19 @@
 
 #ifdef LL_NATIVE_TEST
 
-#define LL_LOG_I(tag, ...) ((void)0)
-#define LL_LOG_W(tag, ...) ((void)0)
-#define LL_LOG_E(tag, ...) ((void)0)
-
 namespace landlink::log {
 inline void init() {}
+namespace detail {
+// Takes the arguments and drops them, so a value computed only to be logged
+// still counts as used (-Wunused under -Werror) in native builds.
+template <typename... Args>
+inline void discard(const Args&...) {}
+} // namespace detail
 } // namespace landlink::log
+
+#define LL_LOG_I(tag, ...) ::landlink::log::detail::discard(tag, __VA_ARGS__)
+#define LL_LOG_W(tag, ...) ::landlink::log::detail::discard(tag, __VA_ARGS__)
+#define LL_LOG_E(tag, ...) ::landlink::log::detail::discard(tag, __VA_ARGS__)
 
 #else  // LL_NATIVE_TEST
 

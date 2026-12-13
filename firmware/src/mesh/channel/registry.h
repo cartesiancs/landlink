@@ -1,19 +1,21 @@
 #pragma once
 
-// Channel registry. Single canonical channel array used by both routers
-// (Landlink-native AES-CCM and Meshtastic-compatible AES-CTR). A channel is
-// the Meshtastic concept of a (name, PSK) pair: max 8 slots indexed 0..7,
-// slot 0 is "Primary" and cannot be deleted.
+// Channel registry. Single canonical channel array used by the Meshtastic
+// router and the Wi-Fi mesh. A channel is the Meshtastic concept of a
+// (name, PSK) pair: max 8 slots indexed 0..7, slot 0 is "Primary" and cannot
+// be deleted.
 //
 // For each slot we precompute:
-//   * key            — expanded ChannelKey (16 or 32 B), used for Meshtastic
-//                      AES-CTR encrypt/decrypt.
-//   * mt_hash        — Meshtastic 1-byte channel hash (header byte 13) used
-//                      to filter incoming frames before decrypt attempt.
-//   * ll_session_key — Landlink AES-CCM-128 session key derived from the raw
-//                      PSK via HKDF-SHA256("ll-channel-v1"). Used for trial
-//                      decryption on RX: each occupied slot's key is tried
-//                      until the CCM MIC verifies.
+//   * key     - expanded ChannelKey (16 or 32 B), used for Meshtastic AES-CTR
+//               encrypt/decrypt.
+//   * mt_hash - Meshtastic 1-byte channel hash (header byte 13) used to filter
+//               incoming frames before a decrypt attempt.
+//
+// Concurrency: readers on different tasks and cores (lora_rx, the senders,
+// the Wi-Fi mesh, the command tasks) only ever get copies, taken under a
+// short lock, so a slot is never seen half-written. Writers are serialized,
+// build the new slot off to the side, persist it, and swap it in at the end:
+// a failed NVS write leaves the previous slot in place.
 //
 // Persistence: NVS namespace "ll.ch". Per slot N in 0..7:
 //   nN (plain blob): UTF-8 name (no NUL, <=12 B)
@@ -43,7 +45,6 @@ namespace landlink::mesh::channel {
 
 inline constexpr uint8_t kMaxSlots         = 8;
 inline constexpr uint8_t kMaxNameBytes     = 12;
-inline constexpr size_t  kLlSessionKeyLen  = 16;
 
 enum Role : uint8_t {
     RolePrimary   = 0,
@@ -60,15 +61,28 @@ struct Slot {
     uint8_t                    psk_raw_len  = 0;                 // 1 / 16 / 32
     meshtastic::ChannelKey     key;
     uint8_t                    mt_hash      = 0;
-    uint8_t                    ll_session_key[kLlSessionKeyLen] = { 0 };
+};
+
+// What the routers need to encrypt or decrypt on a slot.
+struct Crypto {
+    meshtastic::ChannelKey key;
+    uint8_t                mt_hash = 0;
 };
 
 // Load all slots from NVS and run migration. Idempotent; safe to call once
 // at boot. Returns true on success (incl. fresh device with no NVS yet).
 bool init_from_nvs();
 
-// Returns nullptr when the slot is unoccupied.
-const Slot* get(uint8_t index);
+// Copies slot `index` into `out`. Returns false (out untouched) when the
+// slot is unoccupied or out of range.
+bool get(uint8_t index, Slot& out);
+
+// Copies only the key and hash of slot `index` (smaller than a Slot, for the
+// per-frame paths). Returns false when the slot is unoccupied.
+bool get_crypto(uint8_t index, Crypto& out);
+
+// True when slot `index` is occupied.
+bool occupied(uint8_t index);
 
 // Snapshot occupied slots, sorted by index. `out` must hold up to kMaxSlots
 // entries. Returns the number written.
@@ -76,19 +90,20 @@ size_t list(Slot* out, size_t cap);
 
 // Upsert a slot. Validates index (0..7), name length (<=12 B, may be empty
 // to use the index as the display name), PSK length (1/16/32). Recomputes
-// derived keys + hash and persists to NVS. Subscribers are fired on success.
+// derived keys + hash, persists to NVS, then replaces the slot. On failure
+// the previous slot stays as it was.
 bool add_or_update(uint8_t index,
                    const char* name,
                    const uint8_t* psk_raw, size_t psk_raw_len,
                    uint8_t role);
 
-// Remove a slot. Refuses index 0 (Primary is mandatory). Subscribers fire
-// on success.
+// Remove a slot. Refuses index 0 (Primary is mandatory) and keeps the slot
+// when clearing it from NVS fails.
 bool remove(uint8_t index);
 
-// Monotonic counter incremented on each successful mutation. Routers and
-// other consumers can compare cheaply instead of re-snapshotting on every
-// frame.
+// Monotonic counter incremented after each successful mutation. Consumers
+// that cache derived keys read it before copying a slot and recompute when
+// it moves.
 uint32_t epoch();
 
 // Bring the registry in line with the active modem preset
@@ -96,14 +111,8 @@ uint32_t epoch();
 // carries a preset's default name ("LongFast", ...) that differs from the
 // active one, renames it to the active preset's name (PSK and role kept) and
 // persists it. A name the user chose is left alone. Returns true when slot 0
-// was renamed, so the caller can tell the host. Subscribers fire on any
+// was renamed, so the caller can tell the host. The epoch moves on any
 // change.
 bool follow_preset();
-
-using ChangeCallback = void (*)();
-
-// Register a callback fired whenever the registry mutates. Up to a small
-// fixed number of subscribers (routers + tests).
-bool subscribe(ChangeCallback cb);
 
 } // namespace landlink::mesh::channel

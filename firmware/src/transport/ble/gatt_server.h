@@ -40,8 +40,25 @@ using LinkLostHandler = void (*)();
 inline constexpr size_t kInfoMaxBytes = 128;
 
 bool init(uint32_t node_id);
+// Advertising runs fast (30 to 60 ms) for kFastAdvMs after boot and after
+// each disconnect, so the phone reconnects quickly, then slows to 152.5 to
+// 211.25 ms (Apple's recommended values) to save power while nobody connects.
 bool start_advertising();
 void stop_advertising();
+
+inline constexpr uint32_t kFastAdvMs = 30000;
+
+// The live link, for the power status line.
+struct LinkInfo {
+    bool     connected   = false;
+    // Last link pacing request (link_pacing.h): "central" (none yet, the
+    // phone's own choice), "relaxed" or "fast".
+    const char* pace     = "central";
+    uint16_t interval_ms = 0;      // 0 when unknown
+    uint16_t latency     = 0;
+    bool     adv_slow    = false;  // advertising in the slow phase
+};
+LinkInfo link_info();
 
 // Notify path for features to push async events. Fire and forget: the frame
 // is lost when no host is listening.
@@ -72,9 +89,6 @@ void evt_link_lost();
 // `sent_before_ms` (millis()) reached it. Without this, tap deliveries are
 // only confirmed after evtq::kTapConfirmHoldMs.
 void confirm_evt_tap_delivery(uint32_t sent_before_ms);
-
-// Entries still held (unsent or awaiting confirmation).
-size_t pending_evt_count();
 
 // Update the STATE characteristic (FSM state + flag byte).
 void set_state(FsmState state, uint8_t flags);

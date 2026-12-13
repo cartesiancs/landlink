@@ -43,8 +43,11 @@ void test_battery_level() {
     TEST_ASSERT_EQUAL_UINT32(101, battery_level_for(4100, false));
     TEST_ASSERT_EQUAL_UINT32(100, battery_level_for(4200, true));
     TEST_ASSERT_EQUAL_UINT32(100, battery_level_for(4350, true));
-    TEST_ASSERT_EQUAL_UINT32(50, battery_level_for(3750, true));
-    TEST_ASSERT_EQUAL_UINT32(0, battery_level_for(3300, true));
+    // Li-ion curve (shared/util/battery_curve.h): 3800 mV is 60%, 3720 mV
+    // is 50%, so 3750 mV sits 3/8 of the way up that step.
+    TEST_ASSERT_EQUAL_UINT32(53, battery_level_for(3750, true));
+    TEST_ASSERT_EQUAL_UINT32(10, battery_level_for(3300, true));
+    TEST_ASSERT_EQUAL_UINT32(0, battery_level_for(3100, true));
     TEST_ASSERT_EQUAL_UINT32(0, battery_level_for(3000, true));
 }
 

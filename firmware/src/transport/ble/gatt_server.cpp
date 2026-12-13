@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include "shared/protocol/tlv_tags.h"
 #include "shared/util/log.h"
+#include "transport/ble/link_pacing.h"
 #include "transport/ble/log_gate.h"
 
 namespace landlink::transport::ble {
@@ -83,9 +85,125 @@ uint32_t              s_log_dropped = 0;  // under s_log_busy
 volatile uint32_t s_heavy_ms   = 0;
 volatile bool     s_heavy_seen = false;
 
+// Link pacing (link_pacing.h) and advertising speed. Written on the
+// evt_flush task, except the connect/disconnect resets on the NimBLE host
+// task.
+volatile uint32_t  s_connected_ms = 0;
+volatile link_pacing::Mode s_pace_mode = link_pacing::Mode::Central;
+// Log the interval the phone chose, on the first pass after connecting.
+volatile bool      s_pace_report  = false;
+volatile uint32_t  s_adv_fast_until_ms = 0;
+volatile bool      s_adv_slow = false;
+// False after stop_advertising(): the slow phase must not restart it.
+volatile bool      s_adv_wanted = false;
+
+// Advertising intervals in 0.625 ms units.
+constexpr uint16_t kAdvFastMin = 48;   // 30 ms
+constexpr uint16_t kAdvFastMax = 96;   // 60 ms
+constexpr uint16_t kAdvSlowMin = 244;  // 152.5 ms
+constexpr uint16_t kAdvSlowMax = 338;  // 211.25 ms
+
+void wake_flusher();
+
 void mark_heavy_traffic() {
     s_heavy_ms = millis();
+    const bool first = !s_heavy_seen;
     s_heavy_seen = true;
+    // A relaxed link would starve the transfer: let the flusher ask for a
+    // fast one now rather than on its next 1 s pass.
+    if (first || s_pace_mode == link_pacing::Mode::Relaxed) wake_flusher();
+}
+
+void set_adv_speed(bool slow) {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->setMinInterval(slow ? kAdvSlowMin : kAdvFastMin);
+    adv->setMaxInterval(slow ? kAdvSlowMax : kAdvFastMax);
+    s_adv_slow = slow;
+}
+
+// The phone's answer to a parameter request, and any change it makes on its
+// own. NimBLEServer swallows BLE_GAP_EVENT_CONN_UPDATE, so a host listener
+// reports it. Runs on the NimBLE host task.
+ble_gap_event_listener s_gap_listener;
+
+int on_gap_event(ble_gap_event* ev, void*) {
+    if (ev->type != BLE_GAP_EVENT_CONN_UPDATE) return 0;
+    ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(ev->conn_update.conn_handle, &desc) == 0) {
+        LL_LOG_I(kTag, "link update status=%d interval %u.%02u ms latency %u",
+                 ev->conn_update.status,
+                 static_cast<unsigned>(desc.conn_itvl * 125 / 100),
+                 static_cast<unsigned>(desc.conn_itvl * 125 % 100),
+                 static_cast<unsigned>(desc.conn_latency));
+    } else {
+        LL_LOG_I(kTag, "link update status=%d", ev->conn_update.status);
+    }
+    return 0;
+}
+
+// Runs on the evt_flush task about once a second.
+void pace_link(uint32_t now) {
+    const uint16_t conn = s_conn_handle;
+    if (!s_connected || conn == 0xFFFF) return;
+
+    // The interval the phone chose at connect. Later changes are logged by
+    // on_gap_event.
+    if (s_pace_report) {
+        s_pace_report = false;
+        ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(conn, &desc) == 0) {
+            LL_LOG_I(kTag, "link interval %u.%02u ms latency %u",
+                     static_cast<unsigned>(desc.conn_itvl * 125 / 100),
+                     static_cast<unsigned>(desc.conn_itvl * 125 % 100),
+                     static_cast<unsigned>(desc.conn_latency));
+        }
+    }
+
+    const link_pacing::Inputs in{
+        true,
+        now,
+        s_connected_ms,
+        s_heavy_seen,
+        s_heavy_ms,
+        s_state_buf[0] == static_cast<uint8_t>(FsmState::OTA),
+        s_pace_mode,
+    };
+    const link_pacing::Action act = link_pacing::decide(in);
+    if (act == link_pacing::Action::None) return;
+
+    const bool relax = act == link_pacing::Action::RequestRelaxed;
+    const link_pacing::Params& p = relax ? link_pacing::kRelaxed : link_pacing::kFast;
+    ble_gap_upd_params params{};
+    params.itvl_min            = p.itvl_min;
+    params.itvl_max            = p.itvl_max;
+    params.latency             = p.latency;
+    params.supervision_timeout = p.timeout;
+    params.min_ce_len          = BLE_GAP_INITIAL_CONN_MIN_CE_LEN;
+    params.max_ce_len          = BLE_GAP_INITIAL_CONN_MAX_CE_LEN;
+    const int rc = ble_gap_update_params(conn, &params);
+    // Recorded even when the request fails or the phone declines it, so a
+    // refusing phone is not asked again every second. The next change of
+    // traffic asks again.
+    s_pace_mode = relax ? link_pacing::Mode::Relaxed : link_pacing::Mode::Fast;
+    LL_LOG_I(kTag, "link %s requested rc=%d", relax ? "relaxed" : "fast", rc);
+}
+
+// Runs on the evt_flush task about once a second.
+void pace_advertising(uint32_t now) {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    if (s_connected) {
+        // As before: one central at a time is served, so do not keep
+        // advertising beside a connection (a slow restart below could race
+        // a connect).
+        if (adv->isAdvertising()) adv->stop();
+        return;
+    }
+    if (!s_adv_wanted || s_adv_slow) return;
+    if (static_cast<int32_t>(now - s_adv_fast_until_ms) < 0) return;
+    adv->stop();
+    set_adv_speed(true);
+    if (!s_connected) adv->start();
+    LL_LOG_I(kTag, "advertising slowed");
 }
 
 // Runs only on the NimBLE host task (LOG subscribe), so two allocations
@@ -119,6 +237,26 @@ volatile uint32_t s_settle_until_ms = 0;
 // Owned by the evt_flush task: the entry being sent and its EVT frame.
 evtq::Entry s_flush_entry;
 uint8_t     s_flush_frame[4 + evtq::kMaxPayload];
+
+// Serializes direct sends on the EVT and STATE characteristics. notify_evt()
+// and set_state() run on many tasks (lora_rx, the NimBLE host, serial_rx,
+// telemetry, wifi, OTA). NimBLE's no-argument notify() sends the
+// characteristic's shared value buffer without a lock, so two tasks doing
+// setValue() + notify() could swap or lose frames, or realloc the buffer
+// under a send. EVT frames now go out through notify(ptr, len) from the
+// caller's own buffer; this lock keeps the senders from interleaving.
+SemaphoreHandle_t s_send_mutex = nullptr;
+
+class SendLock {
+public:
+    SendLock() : held_(s_send_mutex != nullptr &&
+                       xSemaphoreTake(s_send_mutex, portMAX_DELAY) == pdTRUE) {}
+    ~SendLock() { if (held_) xSemaphoreGive(s_send_mutex); }
+    SendLock(const SendLock&) = delete;
+    SendLock& operator=(const SendLock&) = delete;
+private:
+    bool held_;
+};
 
 class EvtqLock {
 public:
@@ -208,6 +346,8 @@ bool deliver_flush_entry(uint32_t now, evtq::Via& via) {
 [[noreturn]] void evt_flush_task(void*) {
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(evtq::kFlushPollMs));
+        pace_link(millis());
+        pace_advertising(millis());
         {
             EvtqLock lock;
             if (lock.held()) (void)s_evtq.reap(millis());
@@ -275,13 +415,16 @@ bool send_frame(NimBLECharacteristic* chr,
     frame[2] = payload_len & 0xff;
     frame[3] = (payload_len >> 8) & 0xff;
     std::memcpy(frame + 4, payload, payload_len);
-    chr->setValue(frame, 4 + payload_len);
-    chr->notify();
+    SendLock lock;
+    chr->notify(frame, 4 + payload_len);
     return true;
 }
 
 class ServerCb : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer*, ble_gap_conn_desc* desc) override {
+        s_connected_ms = millis();
+        s_pace_mode    = link_pacing::Mode::Central;
+        s_pace_report  = true;
         s_connected = true;
         if (desc != nullptr) s_conn_handle = desc->conn_handle;
         LL_LOG_I(kTag, "connected");
@@ -289,10 +432,16 @@ class ServerCb : public NimBLEServerCallbacks {
     void onDisconnect(NimBLEServer*) override {
         s_connected = false;
         s_conn_handle = 0xFFFF;
+        s_pace_mode = link_pacing::Mode::Central;
         const size_t rewound = rewind_evtq();
         LL_LOG_I(kTag, "disconnected (evtq rewound %u)",
                  static_cast<unsigned>(rewound));
         if (s_link_lost_handler) s_link_lost_handler();
+        // Advertising was stopped on purpose (power off): stay dark.
+        if (!s_adv_wanted) return;
+        // Fast advertising again so the phone finds the device quickly.
+        set_adv_speed(false);
+        s_adv_fast_until_ms = millis() + kFastAdvMs;
         NimBLEDevice::startAdvertising();
     }
     // NimBLE calls this right after the overload above. With two centrals
@@ -319,7 +468,8 @@ class CmdCb : public NimBLECharacteristicCallbacks {
         if (s_cmd_handler) handled = s_cmd_handler(op, seq, p + 4, len);
         if (!handled) {
             const uint8_t err_payload[3] = {
-                0xF0, 0x01, 0x01 /* BAD_ARG */
+                static_cast<uint8_t>(proto::TlvTag::ERR_CODE), 0x01,
+                static_cast<uint8_t>(proto::ErrorCode::BAD_ARG)
             };
             send_frame(s_evt_chr, Opcode::ERROR, seq,
                        err_payload, sizeof(err_payload));
@@ -402,12 +552,14 @@ LogCb    s_log_cb;
 bool init(uint32_t node_id) {
     s_info_id = node_id;
     if (s_evtq_mutex == nullptr) s_evtq_mutex = xSemaphoreCreateMutex();
+    if (s_send_mutex == nullptr) s_send_mutex = xSemaphoreCreateMutex();
 
     char name[32];
     std::snprintf(name, sizeof(name), "Landlink-%04X",
                   static_cast<unsigned>(node_id & 0xFFFF));
 
     NimBLEDevice::init(name);
+    (void)ble_gap_event_listener_register(&s_gap_listener, on_gap_event, nullptr);
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
     NimBLEDevice::setMTU(247);
 
@@ -448,10 +600,14 @@ bool start_advertising() {
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
     adv->addServiceUUID(kSvcUuid);
     adv->setScanResponse(true);
+    set_adv_speed(false);
+    s_adv_fast_until_ms = millis() + kFastAdvMs;
+    s_adv_wanted = true;
     return adv->start();
 }
 
 void stop_advertising() {
+    s_adv_wanted = false;
     NimBLEDevice::getAdvertising()->stop();
 }
 
@@ -511,17 +667,16 @@ void confirm_evt_tap_delivery(uint32_t sent_before_ms) {
     if (lock.held()) (void)s_evtq.confirm_tap_before(sent_before_ms);
 }
 
-size_t pending_evt_count() {
-    EvtqLock lock;
-    return lock.held() ? s_evtq.size() : 0;
-}
-
 void set_state(FsmState state, uint8_t flags) {
-    s_state_buf[0] = static_cast<uint8_t>(state);
-    s_state_buf[1] = flags;
-    if (s_st_chr) {
-        s_st_chr->setValue(s_state_buf, sizeof(s_state_buf));
-        s_st_chr->notify();
+    {
+        SendLock lock;
+        s_state_buf[0] = static_cast<uint8_t>(state);
+        s_state_buf[1] = flags;
+        if (s_st_chr) {
+            // STATE is readable, so its stored value is updated too.
+            s_st_chr->setValue(s_state_buf, sizeof(s_state_buf));
+            s_st_chr->notify(s_state_buf, sizeof(s_state_buf));
+        }
     }
     for (size_t i = 0; i < s_state_tap_count; ++i) {
         s_state_taps[i](state, flags);
@@ -588,6 +743,25 @@ bool cmd_from_ble() {
 }
 
 bool is_connected() { return s_connected; }
+
+LinkInfo link_info() {
+    LinkInfo info;
+    info.adv_slow = s_adv_slow;
+    const uint16_t conn = s_conn_handle;
+    if (!s_connected || conn == 0xFFFF) return info;
+    info.connected = true;
+    switch (s_pace_mode) {
+    case link_pacing::Mode::Central: info.pace = "central"; break;
+    case link_pacing::Mode::Relaxed: info.pace = "relaxed"; break;
+    case link_pacing::Mode::Fast:    info.pace = "fast";    break;
+    }
+    ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn, &desc) == 0) {
+        info.interval_ms = static_cast<uint16_t>(desc.conn_itvl * 5 / 4);
+        info.latency     = desc.conn_latency;
+    }
+    return info;
+}
 
 void disconnect() {
     const uint16_t conn = s_conn_handle;

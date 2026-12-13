@@ -140,6 +140,10 @@ struct Inbound {
     uint8_t  received[(kMaxChunks + 7) / 8] = { 0 };
 };
 Inbound s_in;
+// on_offer admits at most kMaxChunks chunks (window::offer_fits), and every
+// admitted index is marked in this bitmap.
+static_assert(sizeof(Inbound::received) * 8 >= kMaxChunks,
+              "received bitmap must hold kMaxChunks bits");
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -577,9 +581,8 @@ void on_offer(const wifi::Header& h, const wifi::air::Opened& o,
     const uint32_t count = wifi::get_u16(p + 6);
     const uint8_t mime = p[8];
     const uint8_t cap_len = p[41];
-    if (size == 0 || size > kMaxMediaBytes || chunk == 0 || chunk > kAirChunk ||
-        count != win::chunk_count(size, chunk) || !known_mime(mime) ||
-        cap_len > kMaxCaption || o.len < 42u + cap_len) {
+    if (!win::offer_fits(size, chunk, count, kMaxMediaBytes, kAirChunk, kMaxChunks) ||
+        !known_mime(mime) || cap_len > kMaxCaption || o.len < 42u + cap_len) {
         send_reject(h, o, mac, ErrorCode::BAD_ARG);
         return;
     }

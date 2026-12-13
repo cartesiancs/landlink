@@ -38,7 +38,7 @@ flash them is the web flasher at https://landlink.sh/landlink-firmware/flash.
 | PlatformIO env              | Board                                | PMU              | GPS     | LED               | Button                  |
 |-----------------------------|--------------------------------------|------------------|---------|-------------------|-------------------------|
 | `ttgo-t-beam-sx1262`        | LILYGO T-Beam V1.1 + SX1262          | AXP19x / AXP2101 | NEO-M8N | GPIO4 active-high | GPIO38 active-low       |
-| `xiao-esp32s3-wio-sx1262`   | Seeed XIAO ESP32S3 + Wio-SX1262 kit  | none             | none    | GPIO48 active-high | GPIO21 (PROG) active-low |
+| `xiao-esp32s3-wio-sx1262`   | Seeed XIAO ESP32S3 + Wio-SX1262 kit  | none (ADC batt, hand-soldered 100k/100k divider on A0) | none    | GPIO48 active-high | GPIO21 (PROG) active-low |
 | `heltec-v3-sx1262`          | Heltec WiFi LoRa 32 V3               | none (ADC batt)  | none    | GPIO35 active-high | GPIO0 active-low |
 | `heltec-v4-sx1262`          | Heltec WiFi LoRa 32 V4               | none (ADC batt)  | L76K on expansion kit | GPIO35 active-high | GPIO0 active-low |
 | `heltec-wireless-tracker-sx1262` | Heltec Wireless Tracker V1.1    | none (ADC batt)  | UC6580  | GPIO18 active-high | GPIO0 active-low |
@@ -75,10 +75,10 @@ firmware/
 └── src/
     ├── main.cpp            # bring-up + task spawn
     ├── app/                # FSM + dispatch + task wiring
-    ├── features/           # wifi_onboarding, lora_pairing, mesh_*, ota
-    ├── transport/          # ble (NimBLE), lora (RadioLib SX1262)
-    ├── mesh/               # frame, router (flooding), crypto (AES-CCM)
-    ├── hal/                # pmu (AXP192), led, button, gps, storage
+    ├── features/           # wifi_onboarding, mesh_*, ota, remote_admin, media_xfer, ...
+    ├── transport/          # ble (NimBLE), lora (RadioLib SX1262), serial, espnow
+    ├── mesh/               # meshtastic (frame, router, AES-CTR / PKI), channel registry, wifi mesh
+    ├── hal/                # pmu (AXP192 / AXP2101 / ADC), led, button, gps, storage
     └── shared/
         ├── config/         # pins, build info
         ├── protocol/       # GENERATED opcodes.h, tlv_tags.h
@@ -220,17 +220,28 @@ Code: `src/transport/ble/evt_queue.h` (pure logic, `test/test_evt_queue`),
 8. Mesh router (loads network key from NVS)
 9. App FSM + FreeRTOS task swarm
 
-## Milestones (plan §10)
+## Tests
 
-1. Skeleton + blink — **current state of this commit**
-2. Protocol YAML + codegen — ✅ wired
-3. AXP192 bring-up — ✅ compiled, needs hardware verify
-4. BLE advertise + INFO/STATE — ✅ compiled
-5. Pairing flow with fingerprint — handler stub in `cmd_dispatch`
-6. WiFi onboarding — ✅ compiled
-7. LoRa loopback — driver in place, end-to-end needs two boards
-8. Mesh flood + ACK — router in place, unit test to follow
-9. OTA + rollback — ed25519 verify is `TODO` pending signing pipeline
+```bash
+pio test -e native-test     # off-target unit tests (Unity), warnings are errors
+```
+
+The native suites under `test/` compile the real production code (headers and
+`src/*.cpp`), not copies of it: protobuf codecs (including hostile input),
+channel registry, dedup cache, MAC math, SNR handling, peer key policy, OTA
+session framing, media transfer windows and limits, event queue, serial
+framing and more. Hardware paths (radio, BLE, Wi-Fi, NVS) are verified on a
+board. `script/publish-firmware.ts` runs the codegen check and these tests
+before it builds a release.
+
+## Not implemented
+
+- BLE pairing: the GATT characteristics have no security, and `PAIR_*`,
+  `KEY_ROTATE`, `KEY_EXPORT` are reserved in `protocol.yaml` but answer
+  `BAD_ARG`.
+- OTA accepts any image signed with the release key, including an older one
+  (no version floor).
+- No regional duty-cycle limit (upstream lists 10% for EU_868 and TH).
 
 ## OTA signing
 
@@ -249,5 +260,6 @@ build time via `board_build.embed_files = keys/ota_pubkey.bin`.
 - `../src/shared/protocol/landlink.ts`
 - `../src/shared/protocol/uuids.ts`
 
-They are regenerated from `protocol.yaml`. CI runs
-`python3 tools/gen_protocol.py --check` and fails the build on drift.
+They are regenerated from `protocol.yaml`. `python3 tools/gen_protocol.py
+--check` reports drift; the firmware publish script runs it before every
+release build.

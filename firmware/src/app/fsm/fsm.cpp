@@ -1,6 +1,8 @@
 #include "fsm.h"
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "hal/led/led.h"
 #include "shared/util/log.h"
@@ -11,11 +13,31 @@ namespace landlink::app::fsm {
 namespace {
 constexpr const char* kTag = "fsm";
 
+constexpr uint32_t kPairingWindowMs = 60000;
+
 State    s_state = State::BOOT;
 uint8_t  s_flags = 0;
-uint32_t s_pairing_window_deadline = 0;
+uint32_t s_pairing_started_ms = 0;
 // State to return to when an OTA session ends without rebooting.
 State    s_pre_ota_state = State::UNPROVISIONED;
+
+// The notify_* events come from many tasks on both cores (app_fsm, button,
+// wifi, OTA, the command tasks), and each one is a read-modify-write of
+// s_state / s_flags: without a lock two of them could lose a flag bit or
+// interleave enter(). Recursive so a future notify_* may call another.
+// Before init() creates it (boot, single-threaded) the lock is a no-op.
+SemaphoreHandle_t s_mtx = nullptr;
+
+class Lock {
+public:
+    Lock() : held_(s_mtx != nullptr &&
+                   xSemaphoreTakeRecursive(s_mtx, portMAX_DELAY) == pdTRUE) {}
+    ~Lock() { if (held_) xSemaphoreGiveRecursive(s_mtx); }
+    Lock(const Lock&) = delete;
+    Lock& operator=(const Lock&) = delete;
+private:
+    bool held_;
+};
 
 void publish() {
     landlink::transport::ble::set_state(s_state, s_flags);
@@ -45,12 +67,15 @@ void enter(State to) {
 } // namespace
 
 void init() {
+    if (s_mtx == nullptr) s_mtx = xSemaphoreCreateRecursiveMutex();
+    Lock lock;
     s_state = State::BOOT;
     s_flags = 0;
     publish();
 }
 
 void tick() {
+    Lock lock;
     switch (s_state) {
     case State::BOOT:
         enter(State::SELF_TEST);
@@ -63,7 +88,9 @@ void tick() {
         break;
 
     case State::PAIRING:
-        if (millis() >= s_pairing_window_deadline) {
+        // Elapsed time, not a deadline compare: wrap-safe across the
+        // 49.7-day millis() rollover.
+        if (millis() - s_pairing_started_ms >= kPairingWindowMs) {
             s_flags &= ~bits::kPairingWindow;
             enter(State::UNPROVISIONED);
         }
@@ -74,28 +101,32 @@ void tick() {
     }
 }
 
-State current() { return s_state; }
-uint8_t flags() { return s_flags; }
+State current() { Lock lock; return s_state; }
+uint8_t flags() { Lock lock; return s_flags; }
 
 void notify_button_long() {
+    Lock lock;
     if (s_state == State::UNPROVISIONED || s_state == State::READY) {
-        s_pairing_window_deadline = millis() + 60000;
+        s_pairing_started_ms = millis();
         s_flags |= bits::kPairingWindow;
         enter(State::PAIRING);
     }
 }
 
 void notify_factory_reset() {
+    Lock lock;
     enter(State::FACTORY_RESET);
 }
 
 void notify_ble_connected(bool v) {
+    Lock lock;
     if (v) s_flags |= bits::kBleConnected;
     else   s_flags &= ~bits::kBleConnected;
     publish();
 }
 
 void notify_wifi_up(bool v) {
+    Lock lock;
     if (v) s_flags |= bits::kWifiUp;
     else   s_flags &= ~bits::kWifiUp;
     // Wi-Fi coming up completes provisioning; advance to READY. enter()
@@ -108,18 +139,21 @@ void notify_wifi_up(bool v) {
 }
 
 void notify_pair_confirmed() {
+    Lock lock;
     s_flags &= ~bits::kPairingWindow;
     s_flags |= bits::kProvisioned;
     enter(State::WIFI_PROVISIONING);
 }
 
 void notify_ota_begin() {
+    Lock lock;
     if (s_state != State::OTA) s_pre_ota_state = s_state;
     s_flags |= bits::kOtaActive;
     enter(State::OTA);
 }
 
 void notify_ota_end(bool ok) {
+    Lock lock;
     s_flags &= ~bits::kOtaActive;
     // A failed or aborted update leaves the running image untouched, so the
     // device simply carries on where it was. A successful one reboots.
@@ -133,6 +167,7 @@ void notify_ota_end(bool ok) {
 
 void notify_fault(const char* why) {
     LL_LOG_E(kTag, "fault: %s", why);
+    Lock lock;
     enter(State::FAULT);
 }
 
