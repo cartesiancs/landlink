@@ -113,7 +113,7 @@ void test_namespaces_cover_every_store() {
     const char* expected[] = {
         "ll.id", "ll.radio", "ll.ch", "ll.net",
         "ll.wifi", "ll.wmesh", "ll.pki_ks", "ll.remote",
-        "ll.admin",
+        "ll.admin", "ll.auto",
     };
     for (const char* ns : expected) {
         TEST_ASSERT_TRUE_MESSAGE(has_namespace(ns), ns);

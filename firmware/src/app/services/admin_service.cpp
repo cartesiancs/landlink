@@ -27,6 +27,7 @@
 #include "shared/protocol/opcodes.h"
 #include "shared/protocol/tlv_tags.h"
 #include "shared/util/log.h"
+#include "shared/util/minute_limiter.h"
 #include "shared/util/tlv.h"
 #include "transport/ble/gatt_server.h"
 #include "transport/lora/mac.h"
@@ -154,22 +155,7 @@ bool match_pending(uint32_t pkt_id, uint32_t src, const uint8_t* pub, bool take)
 
 // ---- per-minute limiter ------------------------------------------------------
 
-struct MinuteLimiter {
-    uint32_t window_ms = 0;
-    uint8_t  count     = 0;
-    bool     started   = false;
-
-    bool allow(uint32_t now_ms, uint8_t limit) {
-        if (!started || static_cast<uint32_t>(now_ms - window_ms) >= 60000UL) {
-            started   = true;
-            window_ms = now_ms;
-            count     = 0;
-        }
-        if (count >= limit) return false;
-        ++count;
-        return true;
-    }
-};
+using landlink::util::MinuteLimiter;
 
 MinuteLimiter s_fallback_limit;   // lora_rx task, under s_fallback_mux
 portMUX_TYPE  s_fallback_mux = portMUX_INITIALIZER_UNLOCKED;

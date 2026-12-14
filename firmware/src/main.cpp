@@ -15,6 +15,7 @@
 
 #include "app/fsm/fsm.h"
 #include "app/services/admin_service.h"
+#include "app/services/auto_reply_service.h"
 #include "app/services/cmd_dispatch.h"
 #include "shared/config/node_mode.h"
 #include "app/services/tasks.h"
@@ -206,6 +207,9 @@ void meshtastic_payload_sink(uint8_t channel_index,
             h.src, h.dst, h.pkt_id, h.want_ack,
             data.payload, data.payload_len,
             pki_encrypted, meta);
+        // Mention commands (proto 14): after the host got the chat, so its
+        // feed shows the question before the answer.
+        landlink::app::services::auto_reply::on_chat(channel_index, h, data, ctx);
     } else if (data.portnum == kPortnumAdminApp) {
         // Remote admin (proto 10): handled on the admin task.
         landlink::app::services::admin::on_admin_packet(channel_index, h, data, ctx);
@@ -410,6 +414,11 @@ void setup() {
     // Remote admin (proto 10): admin keys, pending radio revert, router and
     // key-cache hooks. After the router, pki_identity and pki_keystore.
     landlink::app::services::admin::init(node_id);
+
+    // Mention commands (proto 14): rules, trusted list and time zone from
+    // NVS, and the answer queue. Before spawn_tasks(): the LoRa RX task
+    // matches chats against the rules.
+    landlink::app::services::auto_reply::init();
 
     // Wi-Fi manager: STA mode + auto-connect from saved credentials. Must run
     // before spawn_tasks() (it touches WiFi.* on this thread; afterwards only

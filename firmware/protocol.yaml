@@ -6,7 +6,7 @@
 
 version: 1
 firmware_name: "landlink"
-proto_version: 13
+proto_version: 14
 
 ble:
   # 128-bit custom UUIDs (8-4-4-4-12). Base encodes "LL-landlink-1" in ASCII
@@ -71,9 +71,11 @@ serial:
     # logs only.
     keepalive_interval_ms: 20000
     timeout_ms: 60000
-    # Native USB boards (USB Serial/JTAG) also end the session as soon as the
-    # USB host disappears (cable unplugged). Closing the port without
-    # unplugging is only detected by the timeout.
+    # Native USB boards (USB Serial/JTAG) also end the session once the USB
+    # link has stayed down for 3 s (cable unplugged, bus suspended). Shorter
+    # start-of-frame gaps, which happen while the host stays attached, only
+    # hold queued events back. Closing the port without unplugging is only
+    # detected by the timeout.
 
 # FSM states surfaced through STATE characteristic.
 fsm_states:
@@ -318,6 +320,54 @@ opcodes:
   REMOTE_COSIGN_ENROLL:  { code: 0x84, dir: C_TO_F, note: "Carries REMOTE_ACCOUNT_BIND (account identity pubkey); device co-signs the enrollment binding." }
   REMOTE_COSIGN_RESULT:  { code: 0x85, dir: F_TO_C, note: "Carries REMOTE_ENROLL_SIG (device signature over the enrollment binding)." }
 
+  # Mention commands (proto 14+). Rules stored on the device (NVS ll.auto, up
+  # to 8, cleared by factory reset) that answer a chat on their own, with or
+  # without a host connected. A chat is addressed to this node when it is a
+  # DM to it or a channel broadcast carrying the Meshtastic mention token
+  # "@!<node id hex>" for it. Its command is the text with every mention
+  # token removed, trimmed, runs of whitespace collapsed, compared ASCII
+  # case-insensitively with each enabled rule's AUTO_TRIGGER (exact match).
+  # Chats that are replies or reactions (Data.reply_id set) or came via MQTT
+  # never trigger. EVERYONE rules answer channel mentions and DMs; MY_DEVICES
+  # (the AUTO_TRUSTED list) and SELECTED (the rule's AUTO_NODES) rules answer
+  # only PKI DMs, and answer them over PKI only. A channel mention is answered
+  # on the same channel as "@!<sender id hex> <body>", a DM as a DM "<body>",
+  # both with Data.reply_id = the trigger's packet id. Limits: 30 s per
+  # (rule, sender), 6 replies a minute, none above 25 % channel use, none on
+  # an RX_ONLY node. Each reply is reported to the host as AUTO_REPLY_SENT.
+  #
+  # AUTO_RULES_GET: answered with one AUTO_RULE_RESULT per stored rule, then
+  # AUTO_CFG_RESULT (AUTO_RULE_COUNT = how many were sent), all on the same
+  # seq.
+  AUTO_RULES_GET:        { code: 0x90, dir: C_TO_F }
+  # One rule: AUTO_RULE_ID, AUTO_ENABLED, AUTO_TRIGGER, AUTO_ACTION,
+  # AUTO_PERMISSION, plus AUTO_REPLY (REPLY_TEXT) and AUTO_NODES (SELECTED).
+  # Also the answer to AUTO_RULE_SET. Answers AUTO_RULE_DELETE with
+  # AUTO_RULE_ID only.
+  AUTO_RULE_RESULT:      { code: 0x91, dir: F_TO_C }
+  # Creates (no AUTO_RULE_ID; NO_SPACE when 8 exist) or replaces (AUTO_RULE_ID
+  # of a stored rule, NOT_FOUND otherwise) a rule. Needs AUTO_TRIGGER (1..32 B,
+  # no mention token, unique after normalising), AUTO_ACTION, AUTO_PERMISSION;
+  # AUTO_REPLY (1..150 B) for REPLY_TEXT; AUTO_NODES (1..8 ids) for SELECTED;
+  # AUTO_ENABLED defaults to 1. BAD_ARG otherwise. Answered with
+  # AUTO_RULE_RESULT.
+  AUTO_RULE_SET:         { code: 0x92, dir: C_TO_F }
+  AUTO_RULE_DELETE:      { code: 0x93, dir: C_TO_F, note: "AUTO_RULE_ID. NOT_FOUND when the slot is empty. Answered with AUTO_RULE_RESULT (AUTO_RULE_ID only)." }
+  # AUTO_RULE_COUNT, AUTO_TRUSTED, TZ_OFFSET_MIN, TIME_SOURCE. Ends an
+  # AUTO_RULES_GET and answers AUTO_TRUSTED_SET and TIME_SET.
+  AUTO_CFG_RESULT:       { code: 0x94, dir: F_TO_C }
+  AUTO_TRUSTED_SET:      { code: 0x95, dir: C_TO_F, note: "AUTO_TRUSTED (0..16 node ids): the host's own devices, replaces the list MY_DEVICES rules allow. Answered with AUTO_CFG_RESULT." }
+  # The host's wall clock: TIMESTAMP_MS (Unix ms) and TZ_OFFSET_MIN (minutes
+  # east of UTC, persisted). Used for REPLY_TIME when the GPS has no time.
+  # Not a setter: allowed in managed mode. Answered with AUTO_CFG_RESULT.
+  TIME_SET:              { code: 0x96, dir: C_TO_F }
+  # AUTO_REPLY_SENT (seq 0): the device sent an automatic reply. NODE_DST
+  # (0xFFFFFFFF on a channel), CHANNEL_INDEX, ACK_PKT_ID (the reply's packet
+  # id), CHAT_REPLY_TO (the trigger's packet id), AUTO_RULE_ID, CHAT_TEXT,
+  # CHAT_PKI_ENCRYPTED when sent over PKI, RX_AGE_MS. Held for a disconnected
+  # host like MESH_RECV chats.
+  AUTO_REPLY_SENT:       { code: 0x97, dir: F_TO_C }
+
   # Generic error
   ERROR:                 { code: 0x7F, dir: F_TO_C }
 
@@ -335,6 +385,9 @@ opcodes:
 #   0x90-0x9F : BLE OTA TLVs
 #   0xA0-0xAF : BLE region TLVs
 #   0xB0-0xBF : BLE mesh-membership TLVs
+#   0xC0-0xCF : channels
+#   0xD0-0xDF : remote relay + remote admin
+#   0xE0-0xEF : mention commands + wall clock
 #   0xF0-0xFF : error/diagnostics
 tlv_tags:
   # Meta
@@ -483,6 +536,19 @@ tlv_tags:
   ADMIN_VARIANT:         { tag: 0xDC, type: u16,   desc: "AdminMessage oneof field number" }
   ADMIN_RESULT:          { tag: 0xDD, type: u8,    desc: "Meshtastic Routing.Error a remote admin request was answered with (0 = ok)" }
 
+  # Mention commands + wall clock (proto 14+)
+  AUTO_RULE_ID:          { tag: 0xE0, type: u8,    desc: "Rule slot 0..7" }
+  AUTO_ENABLED:          { tag: 0xE1, type: u8,    desc: "1 = the rule answers" }
+  AUTO_TRIGGER:          { tag: 0xE2, type: utf8,  desc: "Command word(s) the rule answers, 1..32 B" }
+  AUTO_ACTION:           { tag: 0xE3, type: u8,    desc: "AutoAction value" }
+  AUTO_REPLY:            { tag: 0xE4, type: utf8,  desc: "Reply text of a REPLY_TEXT rule, 1..150 B" }
+  AUTO_PERMISSION:       { tag: 0xE5, type: u8,    desc: "AutoPermission value" }
+  AUTO_NODES:            { tag: 0xE6, type: bytes, desc: "Node ids a SELECTED rule answers, 1..8 x u32 LE" }
+  AUTO_RULE_COUNT:       { tag: 0xE7, type: u8,    desc: "Number of AUTO_RULE_RESULT frames an AUTO_RULES_GET sent" }
+  AUTO_TRUSTED:          { tag: 0xE8, type: bytes, desc: "The host's own devices (MY_DEVICES), 0..16 x u32 LE" }
+  TZ_OFFSET_MIN:         { tag: 0xE9, type: i16,   desc: "Minutes east of UTC for REPLY_TIME, -720..840" }
+  TIME_SOURCE:           { tag: 0xEA, type: u8,    desc: "TimeSource value: where the device's wall clock comes from now" }
+
   # Errors
   ERR_CODE:              { tag: 0xF0, type: u8 }
   ERR_CONTEXT:           { tag: 0xF1, type: utf8 }
@@ -564,6 +630,30 @@ ota_states:
   RECEIVING:             0x02
   REBOOTING:             0x03
   ABORTED:               0x04
+
+# What a mention command answers with (values of the AUTO_ACTION TLV).
+# REPLY_TEXT sends the rule's AUTO_REPLY. REPLY_TIME sends the local date and
+# time ("2026-12-14 15:30:12 UTC+09:00", "Time unavailable" without a clock).
+# REPLY_POSITION sends the node's position ("37.56650, 126.97800 (GPS, 2 min
+# ago)" or "(fixed)", "Position unavailable" without one).
+auto_actions:
+  REPLY_TEXT:            0x00
+  REPLY_TIME:            0x01
+  REPLY_POSITION:        0x02
+
+# Who a mention command answers (values of the AUTO_PERMISSION TLV).
+# EVERYONE: channel mentions and DMs from anyone. MY_DEVICES: PKI DMs from the
+# AUTO_TRUSTED list. SELECTED: PKI DMs from the rule's AUTO_NODES.
+auto_permissions:
+  EVERYONE:              0x00
+  MY_DEVICES:            0x01
+  SELECTED:              0x02
+
+# Where the device's wall clock comes from (values of the TIME_SOURCE TLV).
+time_sources:
+  NONE:                  0x00
+  GPS:                   0x01
+  HOST:                  0x02
 
 # Generic error codes (value of ERR_CODE TLV)
 errors:

@@ -28,10 +28,11 @@ namespace landlink::features::factory_reset {
 //   ll.pki_ks  cached peer public keys
 //   ll.remote  relay device identity, ECDH keys, relay URL and account bind
 //   ll.admin   remote-admin keys, managed flag, pending radio revert
+//   ll.auto    mention-command rules, MY_DEVICES list, time zone offset
 inline constexpr const char* kNamespaces[] = {
     "ll.id",   "ll.radio", "ll.ch",     "ll.net",
     "ll.wifi", "ll.wmesh", "ll.pki_ks", "ll.remote",
-    "ll.admin",
+    "ll.admin", "ll.auto",
 };
 inline constexpr size_t kNamespaceCount = sizeof(kNamespaces) / sizeof(kNamespaces[0]);
 

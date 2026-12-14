@@ -93,7 +93,9 @@ def emit_opcodes_h(spec: dict) -> str:
         lines.append(f"    {name} = {val:#04x},")
     lines.append("};\n")
 
-    for enum_name, key in (("MediaMime", "media_mimes"), ("MediaPhase", "media_phases"), ("OtaState", "ota_states")):
+    for enum_name, key in (("MediaMime", "media_mimes"), ("MediaPhase", "media_phases"), ("OtaState", "ota_states"),
+                           ("AutoAction", "auto_actions"), ("AutoPermission", "auto_permissions"),
+                           ("TimeSource", "time_sources")):
         lines.append(f"\nenum class {enum_name} : uint8_t {{")
         for name, val in spec[key].items():
             lines.append(f"    {name} = {val:#04x},")
@@ -189,6 +191,14 @@ def emit_landlink_ts(spec: dict) -> str:
     lines.extend(enum_block("MediaPhase", spec["media_phases"]))
     lines.append("")
     lines.extend(enum_block("OtaState", spec["ota_states"]))
+    lines.append("")
+    lines.append("// Mention commands (proto 14+): what a rule answers with, who it answers,")
+    lines.append("// and where the device's wall clock comes from.")
+    lines.extend(enum_block("AutoAction", spec["auto_actions"]))
+    lines.append("")
+    lines.extend(enum_block("AutoPermission", spec["auto_permissions"]))
+    lines.append("")
+    lines.extend(enum_block("TimeSource", spec["time_sources"]))
     lines.append("")
     lines.extend(enum_block("ErrorCode", errs))
     lines.append("")

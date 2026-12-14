@@ -138,6 +138,41 @@ supported.
 Code: `src/app/services/admin_service.cpp`, `admin_handlers.cpp`,
 `src/features/remote_admin/`, `src/mesh/meshtastic/admin_pb.*`.
 
+## Mention commands (proto 14)
+
+Rules the device keeps and answers on its own, with or without a host
+connected: someone mentions the node with a rule's word, and it replies.
+Mentions are the Meshtastic convention, the plain text `@!<node id hex>` that
+Meshtastic Android, iOS and web write, so stock clients can run the rules.
+
+- **Addressed.** A DM to this node, or a channel broadcast carrying this
+  node's mention token. The command is the text with every mention token
+  removed, trimmed, whitespace collapsed, ASCII letters lowercased, and must
+  equal a rule's trigger normalised the same way.
+- **Rules.** Up to 8 (`AUTO_RULE_SET` / `AUTO_RULE_DELETE`, read with
+  `AUTO_RULES_GET`, which streams one `AUTO_RULE_RESULT` per pass of the app
+  task and ends with `AUTO_CFG_RESULT`). Trigger 1..32 B, unique; action
+  `REPLY_TEXT` (1..150 B), `REPLY_TIME` or `REPLY_POSITION`; permission
+  `EVERYONE`, `MY_DEVICES` (the host's own devices, `AUTO_TRUSTED_SET`) or
+  `SELECTED` (1..8 node ids). NVS namespace `ll.auto` (`r0`..`r7`, `trusted`,
+  `tz`), cleared by a factory reset.
+- **Who may run a rule.** `EVERYONE` answers channel mentions and DMs.
+  `MY_DEVICES` and `SELECTED` answer only PKI DMs (the sender is proven) and
+  reply over PKI only; a channel sender can be forged by anyone with the key.
+- **Answer.** A channel mention gets `@!<sender> <body>` on the same channel,
+  a DM gets `<body>`, both with `Data.reply_id` = the trigger's packet id, 1-3
+  s later so the trigger's relays clear. Time comes from the GPS, else the
+  last host `TIME_SET` (lost on reboot), in the host's UTC offset; position
+  from the GPS (with the fix's age) or the fixed position.
+- **Limits.** Replies and reactions (`reply_id` set) and MQTT-relayed chats
+  never trigger, so two auto-responders stop after one round. 30 s per (rule,
+  sender), at most 6 replies in any 60 s (sliding window), none above 25 %
+  channel use or on a receive-only node.
+- **Host.** Each reply is reported as `AUTO_REPLY_SENT`, held for a
+  disconnected host like a received chat.
+
+Code: `src/app/services/auto_reply_service.cpp`, `src/features/auto_reply/`.
+
 ## Wi-Fi mesh (ESP-NOW)
 
 Nearby Landlinks can exchange chat text and media over Wi-Fi instead of LoRa.
@@ -189,6 +224,15 @@ queue.
   serial host that has sent at least one CMD, or an online relay. Opening a
   serial session is not enough: the app's port probe sends `INFO_REQ` before
   it has an EVT handler (`src/transport/serial/host_listen.h`).
+- **Native USB boards** (ESP32-S3 USB Serial/JTAG: XIAO, Heltec V4,
+  Wireless Tracker, T-Beam Supreme, T3-S3). On a XIAO the USB start-of-frame
+  signal dropped for 5 to 16 ms about once a minute while the host stayed
+  attached. Such a gap only holds queued events back, and they go out when
+  it ends.
+  The session ends once the link has stayed down for 3 s
+  (`src/transport/serial/host_presence.h`). Every serial frame on these
+  boards is written by one `serial_tx` task on the core of the USB
+  interrupt, because a write from the other core can cut a frame short.
 - **Capacity.** 32 entries in RAM (about 8 KB), lost on reboot. When full,
   the oldest already-sent entry goes first, then the oldest unsent ACK/NAK,
   then the oldest chat. Unsent ACK/NAK entries expire after 10 minutes;
@@ -206,6 +250,7 @@ queue.
 
 Code: `src/transport/ble/evt_queue.h` (pure logic, `test/test_evt_queue`),
 `src/transport/serial/host_listen.h` (`test/test_serial_host_listen`),
+`src/transport/serial/host_presence.h` (`test/test_serial_host_presence`),
 `src/transport/ble/gatt_server.cpp` (`notify_evt_queued`, flusher task).
 
 ## Bring-up order

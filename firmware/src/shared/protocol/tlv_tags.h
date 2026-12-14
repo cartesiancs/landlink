@@ -109,6 +109,17 @@ enum class TlvTag : uint8_t {
     ADMIN_REVERT_SECS = 0xdb,  // Seconds until a remote radio change reverts unless confirmed; 0 = none pending
     ADMIN_VARIANT = 0xdc,  // AdminMessage oneof field number
     ADMIN_RESULT = 0xdd,  // Meshtastic Routing.Error a remote admin request was answered with (0 = ok)
+    AUTO_RULE_ID = 0xe0,  // Rule slot 0..7
+    AUTO_ENABLED = 0xe1,  // 1 = the rule answers
+    AUTO_TRIGGER = 0xe2,  // Command word(s) the rule answers, 1..32 B
+    AUTO_ACTION = 0xe3,  // AutoAction value
+    AUTO_REPLY = 0xe4,  // Reply text of a REPLY_TEXT rule, 1..150 B
+    AUTO_PERMISSION = 0xe5,  // AutoPermission value
+    AUTO_NODES = 0xe6,  // Node ids a SELECTED rule answers, 1..8 x u32 LE
+    AUTO_RULE_COUNT = 0xe7,  // Number of AUTO_RULE_RESULT frames an AUTO_RULES_GET sent
+    AUTO_TRUSTED = 0xe8,  // The host's own devices (MY_DEVICES), 0..16 x u32 LE
+    TZ_OFFSET_MIN = 0xe9,  // Minutes east of UTC for REPLY_TIME, -720..840
+    TIME_SOURCE = 0xea,  // TimeSource value: where the device's wall clock comes from now
     ERR_CODE = 0xf0,
     ERR_CONTEXT = 0xf1,
 };

@@ -112,10 +112,12 @@ bool send_chat_meshtastic(uint8_t channel_index,
     // PkiMode::Prefer: chat text is the canonical PKI-eligible portnum. The
     // router auto-falls-back to channel PSK when the recipient is broadcast
     // or their public_key is not yet cached, matching upstream firmware.
+    // Require (meta.require_pki) never falls back.
     const size_t frame_len = mesh::protocol::meshtastic_router().originate_data(
         channel_index, dst, want_ack, pb_buf, pb_len,
         frame, sizeof(frame), &assigned,
-        mesh::meshtastic::PkiMode::Prefer);
+        meta.require_pki ? mesh::meshtastic::PkiMode::Require
+                         : mesh::meshtastic::PkiMode::Prefer);
     if (frame_len == 0) {
         LL_LOG_W(kTag, "send_chat[mt] originate failed");
         return false;
@@ -123,7 +125,7 @@ bool send_chat_meshtastic(uint8_t channel_index,
     // want_ack messages are bumped to Priority::Reliable so they preempt
     // background telemetry that may have queued behind them.
     const Priority prio = want_ack ? Priority::Reliable : Priority::Default;
-    const bool ok = submit_tx(frame, frame_len, prio, 0);
+    const bool ok = submit_tx(frame, frame_len, prio, meta.not_before_ms);
     LL_LOG_I(kTag, "send_chat[mt] ch=%u dst=%08x text=%u frame=%u pkt_id=%u reply=%u emoji=%d want_ack=%d tx=%d",
              static_cast<unsigned>(channel_index),
              static_cast<unsigned>(dst),

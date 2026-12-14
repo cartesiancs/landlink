@@ -7,6 +7,7 @@
 
 #include "app/fsm/fsm.h"
 #include "app/services/admin_service.h"
+#include "app/services/auto_reply_service.h"
 #include "features/factory_reset/factory_reset.h"
 #include "features/factory_reset/factory_reset_plan.h"
 #include "features/mesh_chat/mesh_chat.h"
@@ -287,6 +288,9 @@ bool is_local_setter(Opcode op) {
     case Opcode::POWER_OFF:
     case Opcode::REMOTE_SET_CONFIG:
     case Opcode::ADMIN_CFG_SET:
+    case Opcode::AUTO_RULE_SET:
+    case Opcode::AUTO_RULE_DELETE:
+    case Opcode::AUTO_TRUSTED_SET:
         return true;
     default:
         return false;
@@ -1216,6 +1220,35 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
         }
         features::pki_keystore::refresh_pins();
         send_admin_cfg_result(seq);
+        return true;
+    }
+
+    // Mention commands (proto 14). The setters are local setters (refused
+    // in managed mode above); TIME_SET only feeds the clock and is not.
+    case Opcode::AUTO_RULES_GET:
+    case Opcode::AUTO_RULE_SET:
+    case Opcode::AUTO_RULE_DELETE:
+    case Opcode::AUTO_TRUSTED_SET:
+    case Opcode::TIME_SET: {
+        ErrorCode err = ErrorCode::OK;
+        switch (op) {
+        case Opcode::AUTO_RULES_GET:
+            err = auto_reply::handle_rules_get(seq);
+            break;
+        case Opcode::AUTO_RULE_SET:
+            err = auto_reply::handle_rule_set(seq, payload, payload_len);
+            break;
+        case Opcode::AUTO_RULE_DELETE:
+            err = auto_reply::handle_rule_delete(seq, payload, payload_len);
+            break;
+        case Opcode::AUTO_TRUSTED_SET:
+            err = auto_reply::handle_trusted_set(seq, payload, payload_len);
+            break;
+        default:
+            err = auto_reply::handle_time_set(seq, payload, payload_len);
+            break;
+        }
+        if (err != ErrorCode::OK) send_error(seq, err);
         return true;
     }
 

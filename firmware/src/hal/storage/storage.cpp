@@ -134,6 +134,15 @@ bool erase_namespace(const char* ns) {
     return ok;
 }
 
+bool erase_key(const char* ns, const char* key) {
+    if (writes_frozen(ns, key)) return false;
+    Preferences p;
+    if (!p.begin(ns, false)) return false;
+    const bool ok = !p.isKey(key) || p.remove(key);
+    p.end();
+    return ok;
+}
+
 // --- wrapped NVS (AES-128-GCM) ----------------------------------------------
 
 bool set_wrapped(const char* ns, const char* key, const uint8_t* plain, size_t plain_len) {

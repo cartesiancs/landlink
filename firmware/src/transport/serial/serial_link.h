@@ -9,7 +9,9 @@
 // logger is muted (log.h routes lines through write_log). The session ends
 // after kSessionTimeoutMs without a valid host frame (the host sends
 // KEEPALIVE every 20 s) or, on boards whose Serial is the native USB
-// Serial/JTAG controller, as soon as the USB host goes away.
+// Serial/JTAG controller, once the USB link has stayed down for
+// presence::kGoneAfterMs. Shorter link gaps only hold queued events back
+// (host_presence.h).
 
 #include <cstddef>
 #include <cstdint>

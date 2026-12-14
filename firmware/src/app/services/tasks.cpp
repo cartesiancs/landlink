@@ -8,6 +8,7 @@
 
 #include "app/fsm/fsm.h"
 #include "app/services/admin_service.h"
+#include "app/services/auto_reply_service.h"
 #include "app/services/power_policy.h"
 #include "app/services/wmesh_service.h"
 #include "features/factory_reset/factory_reset.h"
@@ -58,6 +59,9 @@ TaskHandle_t s_telemetry_task = nullptr;
         features::factory_reset::run_pending();
         features::reboot::run_pending();
         features::power_off::run_pending();
+        // Mention commands: one queued answer and one AUTO_RULES_GET frame
+        // per pass, never blocking.
+        auto_reply::poll();
         // Remote admin work shares this task (and its 8 KB stack); the queue
         // wait doubles as the loop's 20 ms delay.
         admin::poll(20);

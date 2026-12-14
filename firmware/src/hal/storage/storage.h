@@ -27,6 +27,8 @@ bool set_u32(const char* ns, const char* key, uint32_t v);
 bool get_blob(const char* ns, const char* key, uint8_t* buf, size_t& len);
 bool set_blob(const char* ns, const char* key, const uint8_t* buf, size_t len);
 bool erase_namespace(const char* ns);
+// Removes one key; true when it is gone afterwards (also when it never existed).
+bool erase_key(const char* ns, const char* key);
 
 // Factory reset only: every set_* fails from now until the restart, so other
 // tasks (the PKI keystore flush, NodeInfo handling, a racing command) cannot

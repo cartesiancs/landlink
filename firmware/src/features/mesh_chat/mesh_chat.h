@@ -12,6 +12,13 @@ namespace landlink::features::mesh_chat {
 struct ChatMeta {
     uint32_t reply_id = 0;
     bool     emoji    = false;
+    // Send over Meshtastic PKI or not at all (PkiMode::Require): fails when
+    // the recipient's key is unknown. Mention commands restricted to some
+    // nodes answer this way, so a forged sender cannot read the answer.
+    bool     require_pki = false;
+    // millis() before which the frame stays queued (0 = now). Lets an
+    // automatic answer wait out the relays of the message it answers.
+    uint32_t not_before_ms = 0;
 };
 
 // Originate a CHAT_TEXT mesh frame on the given channel: build the Data

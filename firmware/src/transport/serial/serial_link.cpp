@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/stream_buffer.h>
 #include <freertos/task.h>
 
 #include <atomic>
@@ -15,6 +16,15 @@
 #include "shared/protocol/serial_frame.h"
 #include "shared/util/log.h"
 #include "transport/serial/host_listen.h"
+#include "transport/serial/host_presence.h"
+
+// Boards whose Serial is the native USB Serial/JTAG controller (HWCDC).
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && \
+    defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+#define LL_SERIAL_NATIVE_USB 1
+#else
+#define LL_SERIAL_NATIVE_USB 0
+#endif
 
 namespace landlink::transport::serial_link {
 
@@ -37,10 +47,28 @@ constexpr UBaseType_t kRxPriority  = 3;
 constexpr BaseType_t kRxCore       = 0;
 constexpr uint32_t   kRxIdleMs     = 5;
 
-// How long a writer waits for the TX mutex. Log lines give up quickly (they
-// are dropped); protocol frames wait longer.
+// How long a writer waits for the TX mutex, and on native USB for room in the
+// TX stream. Log lines give up quickly (they are dropped); protocol frames
+// wait longer.
 constexpr TickType_t kFrameWait = pdMS_TO_TICKS(500);
 constexpr TickType_t kLogWait   = pdMS_TO_TICKS(50);
+
+#if LL_SERIAL_NATIVE_USB
+// WHY: Arduino-ESP32 2.0.x HWCDC::write() flushes the USB TX FIFO from the
+// calling task while the HWCDC interrupt, on the core that ran
+// Serial.begin(), copies buffered bytes into that FIFO. A write from the
+// other core can flush the FIFO in the middle of that copy, and the
+// interrupt drops the rest of its 64-byte chunk without checking. Measured
+// 2026-12-14 on a XIAO ESP32-S3: 9 of 600 command answers arrived cut short,
+// 1 of 600 once every writer ran on the interrupt's core. So writers queue
+// whole frames here and one TX task on the interrupt's core is the only
+// caller of Serial.write().
+constexpr size_t      kTxStreamBytes = 4096;
+constexpr size_t      kTxChunk       = 256;
+constexpr uint32_t    kTxStack       = 3072;
+constexpr UBaseType_t kTxPriority    = 4;
+StreamBufferHandle_t  s_tx_stream    = nullptr;
+#endif
 
 transport::ble::CmdHandler s_handler = nullptr;
 SemaphoreHandle_t          s_tx_mutex = nullptr;
@@ -49,6 +77,8 @@ std::atomic<bool>          s_active{false};
 std::atomic<uint32_t>      s_last_rx_ms{0};
 // Whether the session's host reads EVT frames; gates queued events.
 listen::HostListen         s_listen;
+// Native USB link gaps vs. a host that left. Only touched by the RX task.
+presence::HostPresence     s_presence;
 
 // A host frame confirms queued events written at least this long before it,
 // so the host had time to read them off the port.
@@ -63,12 +93,13 @@ void on_rx_frame(uint8_t chan, const uint8_t* payload, size_t len, void* ctx);
 // Only touched by the RX task.
 sf::Parser s_parser(&on_rx_frame, nullptr);
 
-// Native USB Serial/JTAG (HWCDC) can tell when the USB host is gone (no SOF
-// for a few ms). It cannot see the host closing the port, so that case falls
-// back to the keepalive timeout. USB-UART bridges expose nothing; timeout only.
-bool host_present() {
-#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && \
-    defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+// Native USB Serial/JTAG (HWCDC) reports whether USB start-of-frames arrive.
+// The raw signal also drops for a moment while the host stays attached (see
+// host_presence.h), so it only holds queued events back; the RX task ends the
+// session once it stays down. It cannot see the host closing the port, which
+// falls back to the keepalive timeout. USB-UART bridges expose nothing.
+bool link_up() {
+#if LL_SERIAL_NATIVE_USB
     return HWCDC::isPlugged();
 #else
     return true;
@@ -88,19 +119,38 @@ bool tx_lock(TickType_t wait) {
 
 void tx_unlock() { xSemaphoreGive(s_tx_mutex); }
 
+// Push one encoded frame to the port. Caller holds the TX lock. On native
+// USB the whole frame is queued for the TX task, or dropped if no room
+// frees up within `wait`; a frame is never cut short.
+void port_write(const uint8_t* frame, size_t n, TickType_t wait) {
+#if LL_SERIAL_NATIVE_USB
+    if (s_tx_stream == nullptr) return;
+    const TickType_t start = xTaskGetTickCount();
+    while (xStreamBufferSpacesAvailable(s_tx_stream) < n) {
+        if (xTaskGetTickCount() - start >= wait) return;
+        vTaskDelay(1);
+    }
+    // Writers are serialized by the TX lock, so this cannot come up short.
+    (void)xStreamBufferSend(s_tx_stream, frame, n, 0);
+#else
+    (void)wait;
+    Serial.write(frame, n);
+#endif
+}
+
 // Frame the payload already written at s_tx_buf + kHeaderLen and push it to
 // the port. Caller holds the TX lock.
-void tx_send_locked(uint8_t chan, size_t payload_len) {
+void tx_send_locked(uint8_t chan, size_t payload_len, TickType_t wait) {
     const size_t n = sf::encode_in_place(chan, s_tx_buf, payload_len,
                                          sizeof(s_tx_buf));
-    if (n > 0) Serial.write(s_tx_buf, n);
+    if (n > 0) port_write(s_tx_buf, n, wait);
 }
 
 void send_frame(uint8_t chan, const uint8_t* payload, size_t len) {
     if (len > sf::kMaxPayload || (len > 0 && payload == nullptr)) return;
     if (!tx_lock(kFrameWait)) return;
     if (len > 0) std::memcpy(s_tx_buf + sf::kHeaderLen, payload, len);
-    tx_send_locked(chan, len);
+    tx_send_locked(chan, len, kFrameWait);
     tx_unlock();
 }
 
@@ -116,7 +166,7 @@ void send_evt(Opcode op, uint8_t seq, const uint8_t* payload, size_t len) {
     f[2] = static_cast<uint8_t>(len & 0xff);
     f[3] = static_cast<uint8_t>((len >> 8) & 0xff);
     if (len > 0) std::memcpy(f + kLlHeaderLen, payload, len);
-    tx_send_locked(sf::chan::kEvt, kLlHeaderLen + len);
+    tx_send_locked(sf::chan::kEvt, kLlHeaderLen + len, kFrameWait);
     tx_unlock();
 }
 
@@ -216,6 +266,56 @@ void on_rx_frame(uint8_t chan, const uint8_t* payload, size_t len, void*) {
     }
 }
 
+void end_session(const char* why) {
+    s_active.store(false);
+    s_listen.session_ended();
+    s_parser.reset();
+    // Queued events the host never confirmed are sent again.
+    transport::ble::evt_link_lost();
+    LL_LOG_I(kTag, "host session ended (%s)", why);
+}
+
+// Momentary link gaps are routine on native USB (about one a minute on the
+// XIAO), so they are summarized: the first one after boot, then at most one
+// line per kGapReportMs. RX task only.
+constexpr uint32_t kGapReportMs = 10UL * 60UL * 1000UL;
+uint32_t s_gap_count       = 0;
+uint32_t s_gap_longest_ms  = 0;
+uint32_t s_gap_reported_ms = 0;  // 0: nothing reported yet
+
+void note_gap(uint32_t now, uint32_t gap_ms) {
+    ++s_gap_count;
+    if (gap_ms > s_gap_longest_ms) s_gap_longest_ms = gap_ms;
+    if (s_gap_reported_ms != 0 && now - s_gap_reported_ms < kGapReportMs) return;
+    LL_LOG_I(kTag, "usb link gaps: %u, longest %u ms (session kept)",
+             static_cast<unsigned>(s_gap_count),
+             static_cast<unsigned>(s_gap_longest_ms));
+    s_gap_count       = 0;
+    s_gap_longest_ms  = 0;
+    s_gap_reported_ms = now | 1u;
+}
+
+// RX task, between reads: track the USB link and end the session on the
+// keepalive timeout or once the host has really gone.
+void poll_session() {
+    const uint32_t now = millis();
+    const presence::Event ev = s_presence.update(link_up(), now);
+    if (!s_active.load()) return;
+    if (now - s_last_rx_ms.load(std::memory_order_relaxed) >= kSessionTimeoutMs) {
+        end_session("keepalive timeout");
+        return;
+    }
+    if (s_presence.gone()) {
+        end_session("usb host gone");
+        return;
+    }
+    if (ev == presence::Event::GapEnded) {
+        // Queued events held during the gap go out now.
+        if (s_listen.listening()) transport::ble::kick_evt_queue();
+        note_gap(now, s_presence.last_gap_ms());
+    }
+}
+
 [[noreturn]] void rx_task(void*) {
     uint8_t rx[256];
     for (;;) {
@@ -228,22 +328,33 @@ void on_rx_frame(uint8_t chan, const uint8_t* payload, size_t len, void*) {
             vTaskDelay(1);
             continue;
         }
-        if (s_active.load() && !is_active()) {
-            s_active.store(false);
-            s_listen.session_ended();
-            s_parser.reset();
-            // Queued events the host never confirmed are sent again.
-            transport::ble::evt_link_lost();
-            LL_LOG_I(kTag, "host session ended (%s)",
-                     host_present() ? "keepalive timeout" : "usb host gone");
-        }
+        poll_session();
         vTaskDelay(pdMS_TO_TICKS(kRxIdleMs));
     }
 }
 
+#if LL_SERIAL_NATIVE_USB
+// The only caller of Serial.write() while a session is open (see
+// s_tx_stream). Runs on the HWCDC interrupt's core. Bytes are held through a
+// momentary link gap, since HWCDC overwrites its oldest buffered bytes while
+// the link is down, and dropped once the session has ended.
+[[noreturn]] void tx_task(void*) {
+    uint8_t chunk[kTxChunk];
+    for (;;) {
+        const size_t n = xStreamBufferReceive(s_tx_stream, chunk, sizeof(chunk),
+                                              portMAX_DELAY);
+        if (n == 0) continue;
+        while (!link_up() && s_active.load()) vTaskDelay(1);
+        if (!s_active.load()) continue;
+        Serial.write(chunk, n);
+    }
+}
+#endif
+
 // TapReady for the queued-event flusher: an open session whose host reads
-// EVT frames.
-bool host_listening() { return s_listen.listening() && is_active(); }
+// EVT frames, with the USB link up right now. Queued events wait out a link
+// gap here and poll_session() kicks the queue when it ends.
+bool host_listening() { return s_listen.listening() && is_active() && link_up(); }
 
 } // namespace
 
@@ -255,6 +366,17 @@ bool init(transport::ble::CmdHandler handler) {
         LL_LOG_E(kTag, "tx mutex alloc failed");
         return false;
     }
+#if LL_SERIAL_NATIVE_USB
+    // HWCDC allocated its interrupt on the core that ran Serial.begin():
+    // log::init() at the top of setup(), the same task that calls init().
+    s_tx_stream = xStreamBufferCreate(kTxStreamBytes, 1);
+    if (s_tx_stream == nullptr ||
+        xTaskCreatePinnedToCore(tx_task, "serial_tx", kTxStack, nullptr,
+                                kTxPriority, nullptr, xPortGetCoreID()) != pdPASS) {
+        LL_LOG_E(kTag, "tx task create failed");
+        return false;
+    }
+#endif
     if (!transport::ble::add_evt_tap(&on_evt, &host_listening) ||
         !transport::ble::add_state_tap(&on_state)) {
         LL_LOG_W(kTag, "no free BLE tap slot; EVT/STATE will not reach serial");
@@ -270,10 +392,9 @@ bool init(transport::ble::CmdHandler handler) {
 
 bool is_active() {
     if (!s_active.load(std::memory_order_relaxed)) return false;
-    if (millis() - s_last_rx_ms.load(std::memory_order_relaxed) >= kSessionTimeoutMs) {
-        return false;
-    }
-    return host_present();
+    // A momentary USB link gap does not close the session: poll_session()
+    // ends it once the host has really gone (host_presence.h).
+    return millis() - s_last_rx_ms.load(std::memory_order_relaxed) < kSessionTimeoutMs;
 }
 
 bool cmd_from_serial() {
@@ -287,7 +408,7 @@ void write_log(const char* line, size_t len) {
     if (len > sf::kMaxPayload) len = sf::kMaxPayload;
     if (!tx_lock(kLogWait)) return;
     std::memcpy(s_tx_buf + sf::kHeaderLen, line, len);
-    tx_send_locked(sf::chan::kLog, len);
+    tx_send_locked(sf::chan::kLog, len, kLogWait);
     tx_unlock();
 }
 
@@ -310,7 +431,7 @@ void write_logf(char level, const char* tag, const char* fmt, ...) {
         if (len > cap - 1) len = cap - 1;
     }
     while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) --len;
-    tx_send_locked(sf::chan::kLog, len);
+    tx_send_locked(sf::chan::kLog, len, kLogWait);
     tx_unlock();
 }
 

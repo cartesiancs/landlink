@@ -28,6 +28,9 @@ uint32_t s_init_ms    = 0;
 bool     s_fix_logged = false;
 // millis() when s_fix.epoch_ms was last set from the GPS clock.
 uint32_t s_epoch_at_ms = 0;
+// millis() when the receiver last reported a valid location. Written on the
+// gps task, read by fix_age_ms() elsewhere (one aligned word, no tearing).
+volatile uint32_t s_loc_at_ms = 0;
 #endif
 
 #if LL_GPS_CAN_SLEEP
@@ -240,6 +243,7 @@ void pump() {
                 s_fix.valid  = true;
                 s_fix.lat_e7 = static_cast<int32_t>(s_gps.location.lat() * 1e7);
                 s_fix.lon_e7 = static_cast<int32_t>(s_gps.location.lng() * 1e7);
+                s_loc_at_ms  = now;
 #if LL_GPS_CAN_SLEEP
                 // isUpdated only fires on a sentence that carries a fix, so
                 // this is a fresh fix from the current power-on.
@@ -302,6 +306,15 @@ Fix latest() {
     if (f.epoch_ms != 0) f.epoch_ms += millis() - s_epoch_at_ms;
 #endif
     return f;
+}
+
+uint32_t fix_age_ms() {
+#if LL_BOARD_HAS_GPS
+    if (!s_fix.valid) return UINT32_MAX;
+    return millis() - s_loc_at_ms;
+#else
+    return UINT32_MAX;
+#endif
 }
 
 Power power() {

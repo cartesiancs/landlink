@@ -8,7 +8,7 @@
 
 namespace landlink::proto {
 
-inline constexpr uint8_t kProtoVersion = 13;
+inline constexpr uint8_t kProtoVersion = 14;
 
 
 enum class Opcode : uint8_t {
@@ -96,6 +96,14 @@ enum class Opcode : uint8_t {
     REMOTE_STATUS = 0x83,
     REMOTE_COSIGN_ENROLL = 0x84,
     REMOTE_COSIGN_RESULT = 0x85,
+    AUTO_RULES_GET = 0x90,
+    AUTO_RULE_RESULT = 0x91,
+    AUTO_RULE_SET = 0x92,
+    AUTO_RULE_DELETE = 0x93,
+    AUTO_CFG_RESULT = 0x94,
+    AUTO_TRUSTED_SET = 0x95,
+    TIME_SET = 0x96,
+    AUTO_REPLY_SENT = 0x97,
     ERROR = 0x7f,
 };
 
@@ -179,6 +187,27 @@ enum class OtaState : uint8_t {
     RECEIVING = 0x02,
     REBOOTING = 0x03,
     ABORTED = 0x04,
+};
+
+
+enum class AutoAction : uint8_t {
+    REPLY_TEXT = 0x00,
+    REPLY_TIME = 0x01,
+    REPLY_POSITION = 0x02,
+};
+
+
+enum class AutoPermission : uint8_t {
+    EVERYONE = 0x00,
+    MY_DEVICES = 0x01,
+    SELECTED = 0x02,
+};
+
+
+enum class TimeSource : uint8_t {
+    NONE = 0x00,
+    GPS = 0x01,
+    HOST = 0x02,
 };
 
 
