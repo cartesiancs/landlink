@@ -65,6 +65,19 @@ enum class TlvTag : uint8_t {
     PUBKEY_X25519 = 0x70,
     NONCE16 = 0x71,
     FINGERPRINT4 = 0x72,
+    AUTH_CLIENT_KEY = 0x73,  // Client ECDSA P-256 public key, uncompressed (65 B)
+    AUTH_NONCE = 0x74,  // Device challenge, fresh per AUTH_HELLO
+    AUTH_SIG = 0x75,  // ECDSA P-256 / SHA-256 signature, raw r||s
+    AUTH_STATUS = 0x76,  // AuthStatus value
+    AUTH_ROLE = 0x77,  // AuthRole value
+    AUTH_ECDH_PUB = 0x78,  // Ephemeral P-256 ECDH public key, uncompressed (65 B)
+    AUTH_SECRET_BOX = 0x79,  // iv (12) || AES-256-GCM ciphertext of K (20) || tag (16)
+    OTP_CODE = 0x7a,  // 6-digit TOTP, 0..999999
+    AUTH_RETRY_S = 0x7b,  // Seconds until the OTP lock ends
+    AUTH_CLIENT_NAME = 0x7c,  // Client label, <=24 B, e.g. iPhone
+    AUTH_SLOT = 0x7d,  // Client slot 0..7 (0 = owner)
+    AUTH_KEY_ID = 0x7e,  // First 8 bytes of SHA-256(client public key)
+    AUTH_CLIENT_COUNT = 0x7f,  // Number of AUTH_CLIENT_RESULT frames an AUTH_CLIENTS_GET sent
     WIFI_SSID = 0x80,
     WIFI_PSK = 0x81,
     WIFI_RSSI = 0x82,

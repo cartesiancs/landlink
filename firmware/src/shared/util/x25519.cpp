@@ -66,6 +66,12 @@ void* calloc_internal_then_psram(size_t n, size_t size) {
     return p;
 }
 
+void* calloc_psram_then_internal(size_t n, size_t size) {
+    void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return p;
+}
+
 void free_any(void* p) { heap_caps_free(p); }
 #endif
 
@@ -76,6 +82,15 @@ bool install_mbedtls_allocator() {
     return mbedtls_platform_set_calloc_free(&calloc_internal_then_psram, &free_any) == 0;
 #else
     return true;
+#endif
+}
+
+void mbedtls_prefer_psram(bool on) {
+#ifndef LL_NATIVE_TEST
+    (void)mbedtls_platform_set_calloc_free(
+        on ? &calloc_psram_then_internal : &calloc_internal_then_psram, &free_any);
+#else
+    (void)on;
 #endif
 }
 

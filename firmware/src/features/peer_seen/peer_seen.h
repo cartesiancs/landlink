@@ -20,9 +20,9 @@ namespace landlink::features::peer_seen {
 
 inline constexpr size_t kCapacity = 32;
 
-// WHY: the app keeps a heard peer for 2 h (PEER_TTL_MS in
-// src/entities/lora-peer/model/store.ts); anything older is not worth
-// replaying.
+// WHY: the app counts a sighting older than 2 h as history, never nearby
+// (HEARD_RECENTLY_MS in src/entities/lora-peer/config/liveness.ts); anything
+// older is not worth replaying.
 inline constexpr uint32_t kMaxReplayAgeS = 2U * 60U * 60U;
 
 // Allocates the table, in PSRAM when the board has it. Call once at boot,

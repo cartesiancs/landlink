@@ -98,6 +98,54 @@ Wi-Fi is not affected: provisioning (`WIFI_SCAN`, `WIFI_CONNECT`,
 `WIFI_GET_STATUS`), auto-connect from saved credentials, and reconnect backoff
 all keep working. Build with `-DLL_REMOTE_RELAY=1` to bring the relay back.
 
+## Client authentication (proto 15)
+
+Only clients the device knows may use it. Every BLE connection and USB
+serial session starts unauthenticated and must pass `AUTH_*` first; until
+then every other command answers `ERROR(UNAUTHED)` and the link receives no
+EVT, queued event, BULK or LOG data (INFO and STATE stay readable). Wire
+details are in `protocol.yaml` ("Client authentication").
+
+- **Clients.** Each app install holds an ECDSA P-256 key pair whose private
+  key never leaves it. The device keeps up to 8 public keys in NVS `ll.auth`:
+  slot 0 is the **owner**, the rest are **members**.
+- **Claim (first client).** An unclaimed device (new, or after a factory
+  reset) is claimed by the first client that connects, with no code
+  (trust on first use). The device makes a 20-byte TOTP secret `K` and
+  hands it to the owner sealed with ephemeral P-256 ECDH, HKDF-SHA256 and
+  AES-256-GCM, so a passive BLE sniffer cannot read it.
+- **Known client.** Signs a fresh 32-byte device nonce (challenge-response,
+  as in WebAuthn or SSH public key auth). The nonce is single use, bound to
+  the link and expires after 30 s, so a captured signature is useless later.
+- **Other clients.** Enter the 6-digit code the owner's app shows (TOTP,
+  RFC 6238: HMAC-SHA1, 30 s step). The device accepts T-1..T+1, never a
+  counter at or below the last one accepted, and after 5 wrong codes locks
+  for 60 s, doubling per failure up to 1 h (the count survives a reboot).
+  Success enrolls the client as a member, who then reconnects like the owner.
+- **Clock.** Codes are checked against the GPS time, else the last
+  authenticated `TIME_SET`. Each owner `TIME_SET` kills codes older than the
+  previous step. With no clock at all (rebooted, no GPS, nobody connected
+  yet) the client's time is used, only above that floor, and adopted on
+  success.
+- **Owner only.** Shows codes, lists clients (`AUTH_CLIENTS_GET`) and removes
+  members (`AUTH_CLIENT_REMOVE`, which also drops the member's live link).
+- **Way out.** A lost owner client cannot be replaced: a factory reset (from
+  an authenticated client, or holding the button 10 s) clears `ll.auth` and
+  the device is unclaimed again.
+- **Links.** BLE auth is per connection (dropped on disconnect); an
+  unauthenticated central is disconnected after 180 s so it cannot hold the
+  device's BLE slot. Serial auth is per session and is dropped when the
+  session ends or the host sends `INFO_REQ` (every port open).
+- **Not covered.** Physical access (button reset, USB reflash, flash dump),
+  confidentiality of the session after auth (frames stay plaintext, so an
+  active relay between a client and a spoofed device can ride a session),
+  and the disabled remote relay, which tunnels straight to the dispatcher.
+
+Code: `src/features/client_auth/` (`auth_policy.h` is the pure rule set,
+`test/test_client_auth_policy`), `src/app/services/cmd_gate.cpp`, and the
+per-link state in `src/transport/ble/gatt_server.cpp` and
+`src/transport/serial/serial_link.cpp`.
+
 ## Remote admin over LoRa (proto 10)
 
 Meshtastic-compatible: `AdminMessage` protobufs on Data.portnum `ADMIN_APP`
@@ -220,8 +268,9 @@ queue.
   again by `MEDIA_LIST_PENDING`.
 - **When it is sent.** Every queued event goes through the queue, connected
   or not. The `evt_flush` task sends it in arrival order as soon as a host
-  listens: a BLE central subscribed to EVT (after a 250 ms settle), a USB
-  serial host that has sent at least one CMD, or an online relay. Opening a
+  listens: an authenticated BLE central subscribed to EVT (after a 250 ms
+  settle), an authenticated USB serial host that has sent at least one CMD,
+  or an online relay. Opening a
   serial session is not enough: the app's port probe sends `INFO_REQ` before
   it has an EVT handler (`src/transport/serial/host_listen.h`).
 - **Native USB boards** (ESP32-S3 USB Serial/JTAG: XIAO, Heltec V4,
@@ -281,11 +330,11 @@ before it builds a release.
 
 ## Not implemented
 
-- BLE pairing: the GATT characteristics have no security, and `PAIR_*`,
-  `KEY_ROTATE`, `KEY_EXPORT` are reserved in `protocol.yaml` but answer
-  `BAD_ARG`.
+- BLE link-layer pairing / encryption: the GATT characteristics have no
+  BLE security; access is controlled by client authentication above, and
+  `KEY_ROTATE` / `KEY_EXPORT` are reserved but answer `BAD_ARG`.
 - OTA accepts any image signed with the release key, including an older one
-  (no version floor).
+  (no version floor), from an authenticated client.
 - No regional duty-cycle limit (upstream lists 10% for EU_868 and TH).
 
 ## OTA signing

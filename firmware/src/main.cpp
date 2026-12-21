@@ -17,9 +17,11 @@
 #include "app/services/admin_service.h"
 #include "app/services/auto_reply_service.h"
 #include "app/services/cmd_dispatch.h"
+#include "app/services/cmd_gate.h"
 #include "shared/config/node_mode.h"
 #include "app/services/tasks.h"
 #include "app/services/wmesh_service.h"
+#include "features/client_auth/client_auth.h"
 #include "features/mesh_chat/mesh_chat.h"
 #include "features/mesh_identity/mesh_identity.h"
 #include "features/ota/ota.h"
@@ -342,8 +344,13 @@ void setup() {
         node_id,
         landlink::build::kProtoVersion);
     landlink::app::services::init_cmd_dispatch();
+    // Client authentication (proto 15): every BLE and USB serial command
+    // passes the gate in app/services/cmd_gate first.
+    if (!landlink::features::client_auth::init(node_id)) {
+        LL_LOG_E(kTag, "client auth init failed");
+    }
     landlink::transport::ble::set_cmd_handler(
-        landlink::app::services::handle_cmd);
+        landlink::app::services::handle_ble_cmd);
     landlink::features::ota::init();
     landlink::transport::ble::set_ota_chunk_handler(
         landlink::app::services::handle_ota_chunk);
@@ -354,7 +361,7 @@ void setup() {
     // USB serial host link: same CMD handler as BLE, EVT/STATE mirrored via
     // the BLE taps while a host session is open (see protocol.yaml `serial`).
     if (!landlink::transport::serial_link::init(
-            landlink::app::services::handle_cmd)) {
+            landlink::app::services::handle_serial_cmd)) {
         LL_LOG_W(kTag, "serial link init failed");
     }
 

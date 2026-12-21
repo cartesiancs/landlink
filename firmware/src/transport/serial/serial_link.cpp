@@ -75,6 +75,12 @@ SemaphoreHandle_t          s_tx_mutex = nullptr;
 TaskHandle_t               s_rx_task  = nullptr;
 std::atomic<bool>          s_active{false};
 std::atomic<uint32_t>      s_last_rx_ms{0};
+// Client authentication (proto 15), per host session like a BLE link. The
+// epoch changes whenever the session starts, ends or the host probes the
+// port again (INFO_REQ), which also drops the auth: a reopened port proves
+// itself afresh. s_auth is the client slot, -1 until AUTH_* passes.
+std::atomic<uint32_t>      s_epoch{1};
+std::atomic<int8_t>        s_auth{-1};
 // Whether the session's host reads EVT frames; gates queued events.
 listen::HostListen         s_listen;
 // Native USB link gaps vs. a host that left. Only touched by the RX task.
@@ -183,9 +189,16 @@ void send_info() {
     if (n > 0) send_frame(sf::chan::kInfoResp, info, n);
 }
 
+void restart_auth() {
+    s_auth.store(-1);
+    s_epoch.fetch_add(1);
+}
+
 // BLE taps: mirror every EVT / STATE emission while a host session is open.
+// EVTs only once the session's client has authenticated; STATE always (it
+// is readable over BLE without auth too).
 void on_evt(Opcode op, uint8_t seq, const uint8_t* payload, size_t len) {
-    if (!is_active()) return;
+    if (!is_active() || s_auth.load() < 0) return;
     send_evt(op, seq, payload, len);
 }
 
@@ -203,6 +216,7 @@ void touch_session() {
     s_last_rx_ms.store(millis());
     s_active.store(true);
     if (!was_active) {
+        restart_auth();
         s_listen.session_started();
         send_state_now();
         LL_LOG_I(kTag, "host session started");
@@ -256,6 +270,9 @@ void on_rx_frame(uint8_t chan, const uint8_t* payload, size_t len, void*) {
         handle_cmd_frame(payload, len);
         break;
     case sf::chan::kInfoReq:
+        // The app probes with INFO_REQ each time it opens the port: whoever
+        // holds it now has to authenticate again.
+        restart_auth();
         send_info();
         break;
     case sf::chan::kKeepalive:
@@ -268,6 +285,7 @@ void on_rx_frame(uint8_t chan, const uint8_t* payload, size_t len, void*) {
 
 void end_session(const char* why) {
     s_active.store(false);
+    restart_auth();
     s_listen.session_ended();
     s_parser.reset();
     // Queued events the host never confirmed are sent again.
@@ -354,7 +372,9 @@ void poll_session() {
 // TapReady for the queued-event flusher: an open session whose host reads
 // EVT frames, with the USB link up right now. Queued events wait out a link
 // gap here and poll_session() kicks the queue when it ends.
-bool host_listening() { return s_listen.listening() && is_active() && link_up(); }
+bool host_listening() {
+    return s_listen.listening() && is_active() && link_up() && s_auth.load() >= 0;
+}
 
 } // namespace
 
@@ -400,6 +420,36 @@ bool is_active() {
 bool cmd_from_serial() {
     const TaskHandle_t t = s_rx_task;
     return t != nullptr && xTaskGetCurrentTaskHandle() == t;
+}
+
+uint32_t session_epoch() { return is_active() ? s_epoch.load() : 0; }
+
+int8_t session_auth(uint32_t epoch) {
+    if (epoch == 0 || s_epoch.load() != epoch || !is_active()) return -1;
+    return s_auth.load();
+}
+
+bool set_session_auth(uint32_t epoch, int8_t slot) {
+    if (epoch == 0 || s_epoch.load() != epoch || !is_active()) return false;
+    s_auth.store(slot);
+    // Events queued while nobody listened go out now.
+    if (slot >= 0) transport::ble::kick_evt_queue();
+    return true;
+}
+
+void revoke_auth_slot(int8_t slot) {
+    if (slot < 0) return;
+    int8_t expected = slot;
+    if (s_auth.compare_exchange_strong(expected, -1)) {
+        LL_LOG_I(kTag, "client removed, session unauthenticated");
+    }
+}
+
+bool reply_evt(uint32_t epoch, Opcode op, uint8_t seq,
+               const uint8_t* payload, size_t len) {
+    if (epoch == 0 || s_epoch.load() != epoch || !is_active()) return false;
+    send_evt(op, seq, payload, len);
+    return true;
 }
 
 void write_log(const char* line, size_t len) {

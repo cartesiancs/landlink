@@ -759,13 +759,9 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
         // Stream one EVT per occupied slot. Mirrors the WIFI_SCAN_RESULT
         // pattern so we never need fragmentation.
         //
-        // PSK is always included. The original design gated readback on
-        // authed() so a casual BLE sniffer couldn't lift keys, but CHANNEL_SET
-        // is ungated (matching MESH_JOIN), so the same sniffer could already
-        // overwrite the channel anyway — the asymmetric gate gave a false
-        // sense of security and prevented the phone from rebuilding Meshtastic
-        // share URLs on reconnect (the phone's local cache gets the empty PSK
-        // back and discards the real one).
+        // PSK is always included, so the phone can rebuild Meshtastic share
+        // URLs on reconnect. Since proto 15 only an authenticated client gets
+        // here (app/services/cmd_gate), the same gate CHANNEL_SET passes.
         //
         // One slot copy at a time rather than a Slot[8] snapshot on the
         // stack (about 100 B each), which this handler's tasks (NimBLE host,
@@ -789,11 +785,8 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
     }
 
     case Opcode::CHANNEL_SET: {
-        // Not gated on authed(): mirrors MESH_JOIN, which installs the
-        // primary 32-byte network key without authentication. Channel CRUD
-        // is no more sensitive than that, and gating here makes the feature
-        // unusable on unprovisioned devices (which is everyone right after
-        // first pairing).
+        // Like every command here, only reached by an authenticated client
+        // (app/services/cmd_gate); no extra check.
         landlink::Tlv idx_tlv, name_tlv, psk_tlv, role_tlv;
         if (!r.find(TlvTag::CHANNEL_INDEX, idx_tlv) || idx_tlv.len != 1) {
             send_error(seq, ErrorCode::BAD_ARG);
@@ -993,9 +986,8 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
         return true;
     }
 
-    // Not gated on authed(), like CHANNEL_SET: the BLE link has no
-    // authenticated session, so the gate is physical reach (BLE or USB, never
-    // the relay) plus the device's own NODE_ID as a confirm token against a
+    // An authenticated client (app/services/cmd_gate) over BLE or USB, never
+    // the relay, plus the device's own NODE_ID as a confirm token against a
     // stray or misrouted frame. The reply and the restart come from the reset
     // task (features/factory_reset).
     case Opcode::FACTORY_RESET: {
@@ -1087,9 +1079,10 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
         return true;
     }
 
-    // OTA is not gated on authed(): the Ed25519 signature over the image is
-    // the gate (only images built and signed by the Landlink release tooling
-    // install), and the same reasoning as CHANNEL_SET applies. Image data only
+    // Two gates: an authenticated client (app/services/cmd_gate), so a
+    // stranger cannot flash an older signed image, and the Ed25519 signature
+    // over the image (only images built and signed by the Landlink release
+    // tooling install). Image data only
     // flows over the BLE OTA characteristic, so the session must be started
     // from BLE too; serial and the relay get BAD_STATE.
     case Opcode::OTA_BEGIN: {
@@ -1187,8 +1180,8 @@ bool dispatch_cmd(Opcode op, uint8_t seq,
         send_admin_cfg_result(seq);
         return true;
 
-    // Not gated on authed(), like CHANNEL_SET: physical reach (BLE / USB) is
-    // the gate. Managed mode refuses it above.
+    // An authenticated client (app/services/cmd_gate) over BLE or USB.
+    // Managed mode refuses it above.
     case Opcode::ADMIN_CFG_SET: {
         namespace ra = features::remote_admin;
         ra::AdminKeySet next = ra::admin_keys::get();

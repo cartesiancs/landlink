@@ -29,10 +29,12 @@ namespace landlink::features::factory_reset {
 //   ll.remote  relay device identity, ECDH keys, relay URL and account bind
 //   ll.admin   remote-admin keys, managed flag, pending radio revert
 //   ll.auto    mention-command rules, MY_DEVICES list, time zone offset
+//   ll.auth    authorized clients (owner + members), TOTP secret, OTP
+//              floor and failure count: a reset device is unclaimed again
 inline constexpr const char* kNamespaces[] = {
     "ll.id",   "ll.radio", "ll.ch",     "ll.net",
     "ll.wifi", "ll.wmesh", "ll.pki_ks", "ll.remote",
-    "ll.admin", "ll.auto",
+    "ll.admin", "ll.auto", "ll.auth",
 };
 inline constexpr size_t kNamespaceCount = sizeof(kNamespaces) / sizeof(kNamespaces[0]);
 

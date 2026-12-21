@@ -35,6 +35,20 @@ bool is_active();
 // transport::ble::cmd_from_ble().
 bool cmd_from_serial();
 
+// Client authentication (proto 15), the serial twin of the BLE per-link API
+// (gatt_server.h). The session epoch changes when a session starts or ends
+// and on every INFO_REQ; 0 means no session. Until the session's client
+// authenticates, EVT broadcasts and queued events are not written to it.
+uint32_t session_epoch();
+// Client slot of the session, or -1 (unauthenticated, or `epoch` is stale).
+int8_t session_auth(uint32_t epoch);
+bool   set_session_auth(uint32_t epoch, int8_t slot);
+// A client was removed: the session loses its auth if it was that client.
+void   revoke_auth_slot(int8_t slot);
+// One EVT to the session's host whatever its auth state, if still `epoch`.
+bool   reply_evt(uint32_t epoch, transport::ble::Opcode op, uint8_t seq,
+                 const uint8_t* payload, size_t len);
+
 // Write one LOG frame (no trailing newline expected; one is stripped if
 // present). No-op when no session is active. Lines longer than the frame
 // payload limit are truncated.

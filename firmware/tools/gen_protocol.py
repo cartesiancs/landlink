@@ -95,7 +95,8 @@ def emit_opcodes_h(spec: dict) -> str:
 
     for enum_name, key in (("MediaMime", "media_mimes"), ("MediaPhase", "media_phases"), ("OtaState", "ota_states"),
                            ("AutoAction", "auto_actions"), ("AutoPermission", "auto_permissions"),
-                           ("TimeSource", "time_sources")):
+                           ("TimeSource", "time_sources"), ("AuthStatus", "auth_statuses"),
+                           ("AuthRole", "auth_roles")):
         lines.append(f"\nenum class {enum_name} : uint8_t {{")
         for name, val in spec[key].items():
             lines.append(f"    {name} = {val:#04x},")
@@ -199,6 +200,11 @@ def emit_landlink_ts(spec: dict) -> str:
     lines.extend(enum_block("AutoPermission", spec["auto_permissions"]))
     lines.append("")
     lines.extend(enum_block("TimeSource", spec["time_sources"]))
+    lines.append("")
+    lines.append("// Client authentication (proto 15+).")
+    lines.extend(enum_block("AuthStatus", spec["auth_statuses"]))
+    lines.append("")
+    lines.extend(enum_block("AuthRole", spec["auth_roles"]))
     lines.append("")
     lines.extend(enum_block("ErrorCode", errs))
     lines.append("")

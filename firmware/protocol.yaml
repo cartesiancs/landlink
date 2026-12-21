@@ -6,7 +6,7 @@
 
 version: 1
 firmware_name: "landlink"
-proto_version: 14
+proto_version: 15
 
 ble:
   # 128-bit custom UUIDs (8-4-4-4-12). Base encodes "LL-landlink-1" in ASCII
@@ -187,7 +187,7 @@ opcodes:
   # channel registry. CHANNEL_LIST_RESULT streams one EVT per occupied slot.
   CHANNEL_LIST:          { code: 0x35, dir: C_TO_F }
   CHANNEL_LIST_RESULT:   { code: 0x36, dir: F_TO_C, note: "One EVT per occupied slot. PSK always included so the phone can rebuild Meshtastic share URLs across reconnects (the SET path is ungated, so asymmetric readback gating provided no real security)." }
-  CHANNEL_SET:           { code: 0x37, dir: C_TO_F, note: "Not gated on authed(); mirrors MESH_JOIN's posture so unprovisioned devices can still receive channel config." }
+  CHANNEL_SET:           { code: 0x37, dir: C_TO_F, note: "Like every setter since proto 15, needs an authenticated client (UNAUTHED otherwise)." }
   CHANNEL_DELETE:        { code: 0x38, dir: C_TO_F }
   CHANNEL_RESULT:        { code: 0x39, dir: F_TO_C, note: "Emitted after SET (carries new slot TLVs) and DELETE (CHANNEL_INDEX only)." }
 
@@ -209,22 +209,88 @@ opcodes:
   # Device telemetry (battery + GPS), pushed periodically while BLE is connected
   DEVICE_TELEMETRY:      { code: 0x70, dir: F_TO_C }
 
-  # Key management
+  # Key management (reserved, never implemented)
   KEY_ROTATE:            { code: 0x40, dir: C_TO_F }
   KEY_EXPORT:            { code: 0x41, dir: C_TO_F, requires: pairing_state }
 
-  # BLE-level pairing handshake (X25519 + fingerprint confirm)
-  PAIR_BEGIN:            { code: 0x48, dir: C_TO_F }
-  PAIR_CHALLENGE:        { code: 0x49, dir: F_TO_C }
-  PAIR_CONFIRM:          { code: 0x4A, dir: C_TO_F }
-  PAIR_RESULT:           { code: 0x4B, dir: F_TO_C }
+  # Client authentication (proto 15+). Every BLE connection and USB serial
+  # session starts unauthenticated: until it passes, the device answers every
+  # CMD except AUTH_HELLO / AUTH_PROVE / AUTH_CLAIM / AUTH_OTP with
+  # ERROR(UNAUTHED) and sends it no EVT, queued event, BULK or LOG data. INFO
+  # and STATE stay readable. Auth is per link: a BLE disconnect, a serial
+  # session end or a serial INFO_REQ (the app's port probe) drops it.
+  #
+  # Each client holds an ECDSA P-256 key pair (private key never leaves it).
+  # The device keeps up to 8 client public keys in NVS ll.auth: slot 0 is the
+  # OWNER (the first client ever, claimed with no code), the rest are MEMBERS
+  # (enrolled with a 6-digit TOTP the owner's app shows). Only a factory reset
+  # (command from an authenticated client, or the 10 s button hold) clears it.
+  #
+  # Every proof is an ECDSA P-256 / SHA-256 signature (raw r||s, 64 B) over
+  #   "landlink-auth-v1" || purpose u8 || node_id u32 LE || AUTH_NONCE (32)
+  #   || AUTH_CLIENT_KEY (65) || extra
+  # purpose 1 PROVE: extra = AUTH_ECDH_PUB (65) when present, else nothing.
+  # purpose 2 CLAIM: extra = AUTH_ECDH_PUB (65) || name_len u8 || name.
+  # purpose 3 OTP:   extra = OTP_CODE u32 LE || TIMESTAMP_MS u64 LE
+  #                          || name_len u8 || name.
+  # The nonce is fresh for each AUTH_HELLO, bound to that link, single use and
+  # expires after 30 s (BAD_STATE when missing or expired: send AUTH_HELLO).
+  #
+  # TOTP (RFC 6238): HMAC-SHA1, 6 digits, 30 s step, T0 = 0, over a 20-byte
+  # secret K the device makes at claim time. The device verifies at its own
+  # clock (GPS, else the last authenticated TIME_SET) and accepts T-1..T+1;
+  # with no clock it uses TIMESTAMP_MS. A counter at or below the last one
+  # accepted (or below T-2 at the owner's last TIME_SET) is refused. Five
+  # wrong codes are free, then the device locks OTP for 60 s, doubling per
+  # further failure up to 1 h; the count survives a reboot.
+  #
+  # K reaches the owner sealed: the device makes an ephemeral P-256 key,
+  #   kek = HKDF-SHA256(ikm = ECDH, salt = AUTH_NONCE,
+  #                     info = "landlink-auth-v1 totp" || node_id u32 LE)
+  #   AUTH_SECRET_BOX = iv (12) || AES-256-GCM(kek, iv, K, aad = node_id u32 LE)
+  #                     ciphertext (20) || tag (16)
+  #
+  # AUTH_HELLO: AUTH_CLIENT_KEY. Answered with AUTH_CHALLENGE on the same seq.
+  AUTH_HELLO:            { code: 0x48, dir: C_TO_F }
+  # AUTH_STATUS, AUTH_NONCE, AUTH_ROLE when KNOWN, AUTH_RETRY_S when the OTP
+  # lock is running.
+  AUTH_CHALLENGE:        { code: 0x49, dir: F_TO_C }
+  # A KNOWN client proves its key: AUTH_SIG, optional AUTH_ECDH_PUB (the owner
+  # asks for K again; ignored for a member). Answered with AUTH_RESULT, or
+  # ERROR(AUTH_FAILED) on a bad signature.
+  AUTH_PROVE:            { code: 0x4A, dir: C_TO_F }
+  # AUTH_ROLE. To the owner after a claim, or a prove carrying AUTH_ECDH_PUB,
+  # also AUTH_ECDH_PUB (device ephemeral) + AUTH_SECRET_BOX.
+  AUTH_RESULT:           { code: 0x4B, dir: F_TO_C }
+  # Only while UNCLAIMED (BAD_STATE otherwise): AUTH_ECDH_PUB (client
+  # ephemeral), AUTH_CLIENT_NAME (optional), AUTH_SIG. The device stores the
+  # key as OWNER and K before it answers with AUTH_RESULT.
+  AUTH_CLAIM:            { code: 0x4C, dir: C_TO_F }
+  # An UNKNOWN client: OTP_CODE, TIMESTAMP_MS (client clock), AUTH_CLIENT_NAME
+  # (optional), AUTH_SIG. Success enrolls the key as MEMBER and answers
+  # AUTH_RESULT; NO_SPACE when 8 clients exist; AUTH_FAILED (+ AUTH_RETRY_S
+  # once locked) on a wrong code or signature; AUTH_LOCKED + AUTH_RETRY_S
+  # while locked.
+  AUTH_OTP:              { code: 0x4D, dir: C_TO_F }
+  # Owner only (NOT_OWNER otherwise). Answered with one AUTH_CLIENT_RESULT per
+  # client, then AUTH_CLIENTS_DONE, all on the same seq.
+  AUTH_CLIENTS_GET:      { code: 0x42, dir: C_TO_F }
+  # AUTH_SLOT, AUTH_ROLE, AUTH_KEY_ID, AUTH_CLIENT_NAME. Answers
+  # AUTH_CLIENT_REMOVE with AUTH_SLOT only.
+  AUTH_CLIENT_RESULT:    { code: 0x43, dir: F_TO_C }
+  AUTH_CLIENTS_DONE:     { code: 0x44, dir: F_TO_C, note: "AUTH_CLIENT_COUNT = how many AUTH_CLIENT_RESULT frames the GET sent." }
+  # Owner only: AUTH_SLOT + AUTH_KEY_ID of that slot as a confirm token
+  # (BAD_ARG on mismatch or slot 0, NOT_FOUND when empty). The removed
+  # client's live link loses its auth at once.
+  AUTH_CLIENT_REMOVE:    { code: 0x45, dir: C_TO_F }
 
   # Factory reset (proto 7+). Erases every Landlink NVS namespace (Wi-Fi,
   # channels, radio settings, owner name, node identity salt, PKI keys, peer
-  # key cache, relay identity) and reboots, so the device comes back with a
+  # key cache, relay identity, authorized clients) and reboots, so the device comes back with a
   # new node id. Carries NODE_ID = the device's own node id as a confirm token;
   # missing or mismatched is BAD_ARG. BLE and USB serial only (the relay gets
-  # BAD_STATE); BUSY during OTA or while a reset is already running. Answered
+  # BAD_STATE), and since proto 15 only from an authenticated client; BUSY
+  # during OTA or while a reset is already running. Answered
   # with FACTORY_RESET_RESULT on the same seq once everything is erased, or
   # ERROR(STORAGE_FAIL) if a namespace could not be cleared; the device
   # restarts ~500 ms later either way. Every other command gets BUSY while the
@@ -298,9 +364,9 @@ opcodes:
 
   # OTA (proto 3+). BLE only; refused over serial and the relay.
   # Signed message: "LLOTA1" || sha256(image) || u8 len || OTA_TARGET || u8 len || OTA_VERSION,
-  # Ed25519 with the key embedded from firmware/keys/ota_pubkey.bin. The
-  # signature is the only gate (no authed()); it is checked before any flash
-  # is touched.
+  # Ed25519 with the key embedded from firmware/keys/ota_pubkey.bin, checked
+  # before any flash is touched. Since proto 15 OTA_BEGIN also needs an
+  # authenticated client, so a stranger cannot flash an older signed image.
   OTA_BEGIN:             { code: 0x60, dir: C_TO_F, note: "OTA_SIZE, OTA_SHA256, OTA_SIG_ED25519, OTA_TARGET, OTA_VERSION. Answered with OTA_STATUS(READY, OTA_OFFSET=0, OTA_CHUNK_MAX) on the same seq, or ERROR (WRONG_TARGET, CRYPTO_FAIL, NO_SPACE, BUSY, BAD_STATE)." }
   OTA_CHUNK:             { code: 0x61, dir: C_TO_F, note: "Not a CMD frame; image data goes over the OTA characteristic." }
   OTA_COMMIT:            { code: 0x62, dir: C_TO_F, note: "Device checks SHA-256, switches the boot slot, answers OTA_STATUS(REBOOTING) on the same seq, then restarts. ERROR(CRYPTO_FAIL) on hash mismatch." }
@@ -380,7 +446,7 @@ opcodes:
 #   0x40-0x4F : ack / routing
 #   0x50-0x5F : beacon / peer meta
 #   0x60-0x6F : Wi-Fi mesh + media
-#   0x70-0x7F : pairing (X25519)
+#   0x70-0x7F : pairing (X25519) + client authentication
 #   0x80-0x8F : BLE WiFi TLVs
 #   0x90-0x9F : BLE OTA TLVs
 #   0xA0-0xAF : BLE region TLVs
@@ -477,6 +543,21 @@ tlv_tags:
   PUBKEY_X25519:         { tag: 0x70, type: bytes32 }
   NONCE16:               { tag: 0x71, type: bytes16 }
   FINGERPRINT4:          { tag: 0x72, type: bytes4 }
+
+  # Client authentication (proto 15+)
+  AUTH_CLIENT_KEY:       { tag: 0x73, type: bytes, desc: "Client ECDSA P-256 public key, uncompressed (65 B)" }
+  AUTH_NONCE:            { tag: 0x74, type: bytes32, desc: "Device challenge, fresh per AUTH_HELLO" }
+  AUTH_SIG:              { tag: 0x75, type: bytes64, desc: "ECDSA P-256 / SHA-256 signature, raw r||s" }
+  AUTH_STATUS:           { tag: 0x76, type: u8,    desc: "AuthStatus value" }
+  AUTH_ROLE:             { tag: 0x77, type: u8,    desc: "AuthRole value" }
+  AUTH_ECDH_PUB:         { tag: 0x78, type: bytes, desc: "Ephemeral P-256 ECDH public key, uncompressed (65 B)" }
+  AUTH_SECRET_BOX:       { tag: 0x79, type: bytes, desc: "iv (12) || AES-256-GCM ciphertext of K (20) || tag (16)" }
+  OTP_CODE:              { tag: 0x7A, type: u32,   desc: "6-digit TOTP, 0..999999" }
+  AUTH_RETRY_S:          { tag: 0x7B, type: u16,   desc: "Seconds until the OTP lock ends" }
+  AUTH_CLIENT_NAME:      { tag: 0x7C, type: utf8,  desc: "Client label, <=24 B, e.g. iPhone" }
+  AUTH_SLOT:             { tag: 0x7D, type: u8,    desc: "Client slot 0..7 (0 = owner)" }
+  AUTH_KEY_ID:           { tag: 0x7E, type: bytes, desc: "First 8 bytes of SHA-256(client public key)" }
+  AUTH_CLIENT_COUNT:     { tag: 0x7F, type: u8,    desc: "Number of AUTH_CLIENT_RESULT frames an AUTH_CLIENTS_GET sent" }
 
   # BLE WiFi
   WIFI_SSID:             { tag: 0x80, type: utf8 }
@@ -655,6 +736,20 @@ time_sources:
   GPS:                   0x01
   HOST:                  0x02
 
+# Client authentication (proto 15+): values of the AUTH_STATUS TLV. UNCLAIMED:
+# no client yet, AUTH_CLAIM makes this one the owner. KNOWN: this key is
+# enrolled, AUTH_PROVE. UNKNOWN: AUTH_OTP with the owner's code.
+auth_statuses:
+  UNCLAIMED:             0x00
+  KNOWN:                 0x01
+  UNKNOWN:               0x02
+
+# Values of the AUTH_ROLE TLV. Only the owner holds the TOTP secret and may
+# list or remove clients.
+auth_roles:
+  OWNER:                 0x00
+  MEMBER:                0x01
+
 # Generic error codes (value of ERR_CODE TLV)
 errors:
   OK:                    0x00
@@ -673,4 +768,7 @@ errors:
   WRONG_TARGET:          0x0D
   MANAGED:               0x0E
   USB_POWERED:           0x0F   # POWER_OFF refused while USB power is present (proto 13+)
+  AUTH_FAILED:           0x10   # Bad signature or wrong OTP code (proto 15+)
+  AUTH_LOCKED:           0x11   # Too many wrong codes; AUTH_RETRY_S says how long (proto 15+)
+  NOT_OWNER:             0x12   # Owner-only command from a member (proto 15+)
   INTERNAL:              0xFF

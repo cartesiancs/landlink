@@ -8,7 +8,7 @@
 
 namespace landlink::proto {
 
-inline constexpr uint8_t kProtoVersion = 14;
+inline constexpr uint8_t kProtoVersion = 15;
 
 
 enum class Opcode : uint8_t {
@@ -68,10 +68,16 @@ enum class Opcode : uint8_t {
     DEVICE_TELEMETRY = 0x70,
     KEY_ROTATE = 0x40,
     KEY_EXPORT = 0x41,
-    PAIR_BEGIN = 0x48,
-    PAIR_CHALLENGE = 0x49,
-    PAIR_CONFIRM = 0x4a,
-    PAIR_RESULT = 0x4b,
+    AUTH_HELLO = 0x48,
+    AUTH_CHALLENGE = 0x49,
+    AUTH_PROVE = 0x4a,
+    AUTH_RESULT = 0x4b,
+    AUTH_CLAIM = 0x4c,
+    AUTH_OTP = 0x4d,
+    AUTH_CLIENTS_GET = 0x42,
+    AUTH_CLIENT_RESULT = 0x43,
+    AUTH_CLIENTS_DONE = 0x44,
+    AUTH_CLIENT_REMOVE = 0x45,
     FACTORY_RESET = 0x50,
     FACTORY_RESET_RESULT = 0x51,
     REBOOT = 0x52,
@@ -211,6 +217,19 @@ enum class TimeSource : uint8_t {
 };
 
 
+enum class AuthStatus : uint8_t {
+    UNCLAIMED = 0x00,
+    KNOWN = 0x01,
+    UNKNOWN = 0x02,
+};
+
+
+enum class AuthRole : uint8_t {
+    OWNER = 0x00,
+    MEMBER = 0x01,
+};
+
+
 enum class ErrorCode : uint8_t {
     OK = 0x00,
     BAD_ARG = 0x01,
@@ -228,6 +247,9 @@ enum class ErrorCode : uint8_t {
     WRONG_TARGET = 0x0d,
     MANAGED = 0x0e,
     USB_POWERED = 0x0f,
+    AUTH_FAILED = 0x10,
+    AUTH_LOCKED = 0x11,
+    NOT_OWNER = 0x12,
     INTERNAL = 0xff,
 };
 

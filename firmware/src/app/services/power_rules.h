@@ -16,6 +16,8 @@ struct ClockInputs {
 //   they are covered here too.
 // - OTA: flash writes, hashing and the signature check on the image.
 // BLE, LoRa and the mesh crypto run at 80 MHz, as they do on upstream.
+// Client auth P-256 math raises the clock itself while it runs
+// (hal::cpu::boost_begin), so it is not an input here.
 constexpr bool want_fast_cpu(const ClockInputs& in) {
     return in.wifi_radio_on || in.ota_active;
 }

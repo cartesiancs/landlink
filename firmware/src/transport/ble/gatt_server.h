@@ -61,7 +61,8 @@ struct LinkInfo {
 LinkInfo link_info();
 
 // Notify path for features to push async events. Fire and forget: the frame
-// is lost when no host is listening.
+// is lost when no host is listening. Reaches authenticated hosts only (see
+// client authentication below).
 bool notify_evt(Opcode op, uint8_t seq,
                 const uint8_t* payload, size_t payload_len);
 
@@ -138,6 +139,31 @@ void set_link_lost_handler(LinkLostHandler h);
 // True when called from inside a BLE CMD write callback (as opposed to the
 // same handler invoked by the serial link or the remote relay).
 bool cmd_from_ble();
+
+// Client authentication (proto 15). Auth is per link: each connected
+// central has an epoch (unique per connection, 0 = not connected) and, once
+// it passes AUTH_*, the client slot it proved (-1 until then). Until then it
+// receives only the replies sent with notify_evt_to; notify_evt broadcasts,
+// queued events, BULK and LOG notifications go to authenticated centrals
+// only, and its OTA and BULK writes are ignored. A central that stays
+// unauthenticated for kUnauthIdleMs is disconnected.
+inline constexpr uint32_t kUnauthIdleMs = 180000;
+
+// Connection handle of the CMD write being handled; valid inside the
+// CmdHandler on the NimBLE host task.
+uint16_t cmd_conn();
+uint32_t conn_epoch(uint16_t conn);
+// Client slot of the link, or -1 (unauthenticated, or `epoch` is stale).
+int8_t conn_auth(uint16_t conn, uint32_t epoch);
+// Marks the link authenticated as `slot` (or back to -1). False when the link
+// is gone or `epoch` no longer matches. Releases queued events on success.
+bool set_conn_auth(uint16_t conn, uint32_t epoch, int8_t slot);
+// A client was removed: every link authenticated as `slot` loses its auth
+// and is disconnected.
+void revoke_auth_slot(int8_t slot);
+// One EVT to one link whatever its auth state, if it is still `epoch`.
+bool notify_evt_to(uint16_t conn, uint32_t epoch, Opcode op, uint8_t seq,
+                   const uint8_t* payload, size_t payload_len);
 
 // Notify one raw frame on the BULK characteristic. Unlike notify_evt this
 // reports failure: it retries while the NimBLE mbuf pool is exhausted and

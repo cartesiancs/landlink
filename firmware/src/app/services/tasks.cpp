@@ -11,6 +11,7 @@
 #include "app/services/auto_reply_service.h"
 #include "app/services/power_policy.h"
 #include "app/services/wmesh_service.h"
+#include "features/client_auth/client_auth.h"
 #include "features/factory_reset/factory_reset.h"
 #include "features/mesh_chat/mesh_chat.h"
 #include "features/mesh_identity/beacon_schedule.h"
@@ -62,6 +63,9 @@ TaskHandle_t s_telemetry_task = nullptr;
         // Mention commands: one queued answer and one AUTO_RULES_GET frame
         // per pass, never blocking.
         auto_reply::poll();
+        // Client auth (proto 15): one queued AUTH_* command per pass. Its
+        // P-256 work holds this loop for up to ~1.5 s.
+        features::client_auth::poll();
         // Remote admin work shares this task (and its 8 KB stack); the queue
         // wait doubles as the loop's 20 ms delay.
         admin::poll(20);
@@ -219,8 +223,8 @@ void send_position_or_telemetry() {
     // staying cheap. All WiFi work lives here so the BLE thread never blocks.
     for (;;) {
         features::wifi::tick(millis());
-        // CPU clock follows the Wi-Fi radio and OTA (power_rules.h). Only
-        // this task changes the clock.
+        // CPU clock follows the Wi-Fi radio and OTA (power_rules.h). This
+        // task sets the base clock; client auth boosts it briefly (hal/cpu).
         power::tick();
         vTaskDelay(pdMS_TO_TICKS(500));
     }

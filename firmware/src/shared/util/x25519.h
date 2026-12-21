@@ -23,6 +23,14 @@ namespace landlink::util::x25519 {
 // in setup(), before any task uses mbedtls.
 bool install_mbedtls_allocator();
 
+// Makes mbedtls take PSRAM first (true) or internal RAM first (false, the
+// order install_mbedtls_allocator() sets) for the allocations that follow,
+// on every task. For bursts that would otherwise drain internal RAM: one
+// P-256 operation holds about 5 KB at once, nearly all a classic ESP32 has
+// left. Blocks are freed with heap_caps_free either way, so they may cross a
+// switch. Not nestable: client_auth is the only caller.
+void mbedtls_prefer_psram(bool on);
+
 // Creates the RNG lock and seeds the shared CTR-DRBG. Call once in setup(),
 // before any task starts. Returns false only if mbedtls entropy seeding fails
 // (very rare; treat as hardware fault); later calls retry the seeding.

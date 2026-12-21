@@ -59,7 +59,119 @@ size_t          s_evt_tap_count   = 0;
 size_t          s_state_tap_count = 0;
 
 volatile bool s_connected = false;
+// The most recent central, for link pacing and the power status line.
 volatile uint16_t s_conn_handle = 0xFFFF;
+
+// One entry per connected central. Client authentication (proto 15) is per
+// link: until a central passes it, it gets replies to its own AUTH_* and
+// UNAUTHED errors only, never EVT broadcasts, queued events, BULK or LOG
+// data. `epoch` is unique per link, so a handle NimBLE reuses for the next
+// central never inherits the previous one's state. Written on the NimBLE host
+// task (connect, disconnect, subscribe) and by client auth on the app_fsm
+// task (set_conn_auth); read on every sending task. s_conns_mux guards a few loads
+// and stores at a time, never a send.
+#ifdef CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+constexpr size_t kMaxConns = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+#else
+constexpr size_t kMaxConns = 3;
+#endif
+struct ConnEntry {
+    uint16_t handle   = 0xFFFF;
+    uint32_t epoch    = 0;
+    int8_t   auth     = -1;    // client slot once authenticated
+    bool     evt_sub  = false;
+    bool     bulk_sub = false;
+    uint32_t since_ms = 0;
+};
+ConnEntry    s_conns[kMaxConns];
+uint32_t     s_epoch_seq = 0;
+portMUX_TYPE s_conns_mux = portMUX_INITIALIZER_UNLOCKED;
+// Connection handle of the CMD write being handled (NimBLE host task).
+volatile uint16_t s_cmd_conn = 0xFFFF;
+
+// Caller holds s_conns_mux.
+ConnEntry* find_conn_locked(uint16_t handle) {
+    if (handle == 0xFFFF) return nullptr;
+    for (ConnEntry& e : s_conns) {
+        if (e.handle == handle) return &e;
+    }
+    return nullptr;
+}
+
+void add_conn(uint16_t handle) {
+    portENTER_CRITICAL(&s_conns_mux);
+    ConnEntry* slot = find_conn_locked(handle);
+    if (slot == nullptr) {
+        for (ConnEntry& e : s_conns) {
+            if (e.handle == 0xFFFF) { slot = &e; break; }
+        }
+    }
+    if (slot != nullptr) {
+        *slot = ConnEntry{};
+        slot->handle   = handle;
+        slot->epoch    = ++s_epoch_seq;
+        slot->since_ms = millis();
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+}
+
+// Removes the link; reports whether it was authenticated and which central
+// (if any) is still connected.
+void remove_conn(uint16_t handle, bool& was_authed, uint16_t& remaining) {
+    was_authed = false;
+    remaining  = 0xFFFF;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (ConnEntry& e : s_conns) {
+        if (e.handle == 0xFFFF) continue;
+        if (e.handle == handle) {
+            was_authed = e.auth >= 0;
+            e = ConnEntry{};
+        } else {
+            remaining = e.handle;
+        }
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+}
+
+// Authenticated centrals with EVT notifications on. Returns the count.
+size_t authed_evt_conns(uint16_t out[kMaxConns]) {
+    size_t n = 0;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (const ConnEntry& e : s_conns) {
+        if (e.handle != 0xFFFF && e.auth >= 0 && e.evt_sub) out[n++] = e.handle;
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    return n;
+}
+
+// The first authenticated central subscribed to EVT (`bulk` false) or BULK.
+uint16_t authed_conn(bool bulk) {
+    uint16_t h = 0xFFFF;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (const ConnEntry& e : s_conns) {
+        if (e.handle == 0xFFFF || e.auth < 0) continue;
+        if (bulk ? e.bulk_sub : e.evt_sub) { h = e.handle; break; }
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    return h;
+}
+
+bool conn_is_authed(uint16_t handle) {
+    portENTER_CRITICAL(&s_conns_mux);
+    const ConnEntry* e = find_conn_locked(handle);
+    const bool ok = e != nullptr && e->auth >= 0;
+    portEXIT_CRITICAL(&s_conns_mux);
+    return ok;
+}
+
+void set_sub(uint16_t handle, bool bulk, bool on) {
+    portENTER_CRITICAL(&s_conns_mux);
+    ConnEntry* e = find_conn_locked(handle);
+    if (e != nullptr) {
+        if (bulk) e->bulk_sub = on; else e->evt_sub = on;
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+}
 
 char s_info_fw[16]  = "";
 char s_info_hw[48]  = "";
@@ -188,6 +300,24 @@ void pace_link(uint32_t now) {
     LL_LOG_I(kTag, "link %s requested rc=%d", relax ? "relaxed" : "fast", rc);
 }
 
+// Runs on the evt_flush task about once a second. A central that has not
+// passed client auth within kUnauthIdleMs is dropped, so a stranger cannot
+// hold the device's only BLE slot and keep the owner out.
+void drop_idle_unauthed(uint32_t now) {
+    uint16_t stale = 0xFFFF;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (const ConnEntry& e : s_conns) {
+        if (e.handle != 0xFFFF && e.auth < 0 && now - e.since_ms >= kUnauthIdleMs) {
+            stale = e.handle;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    if (stale == 0xFFFF || s_server == nullptr) return;
+    LL_LOG_I(kTag, "dropping unauthenticated central");
+    s_server->disconnect(stale);
+}
+
 // Runs on the evt_flush task about once a second.
 void pace_advertising(uint32_t now) {
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -281,8 +411,7 @@ size_t rewind_evtq() {
 }
 
 bool ble_evt_ready() {
-    return s_connected && s_conn_handle != 0xFFFF && s_evt_chr != nullptr &&
-           s_evt_chr->getSubscribedCount() > 0;
+    return s_evt_chr != nullptr && authed_conn(/*bulk=*/false) != 0xFFFF;
 }
 
 bool any_tap_ready() {
@@ -298,13 +427,9 @@ bool host_ready() { return ble_evt_ready() || any_tap_ready(); }
 // pool is full. Go to the host API so we can see the failure and retry;
 // ble_gattc_notify_custom consumes the mbuf on success and error. Blocks up
 // to ~200 ms, so never call it from the NimBLE host task.
-bool notify_custom_retry(NimBLECharacteristic* chr,
+bool notify_custom_retry(uint16_t conn, NimBLECharacteristic* chr,
                          const uint8_t* data, size_t len) {
-    const uint16_t conn = s_conn_handle;
-    if (chr == nullptr || !s_connected || conn == 0xFFFF ||
-        chr->getSubscribedCount() == 0) {
-        return false;
-    }
+    if (chr == nullptr || conn == 0xFFFF) return false;
     for (int attempt = 0; attempt < 40; ++attempt) {
         os_mbuf* om = ble_hs_mbuf_from_flat(data, static_cast<uint16_t>(len));
         if (om != nullptr) {
@@ -329,9 +454,10 @@ bool deliver_flush_entry(uint32_t now, evtq::Via& via) {
     s_flush_frame[2] = static_cast<uint8_t>(n & 0xff);
     s_flush_frame[3] = static_cast<uint8_t>((n >> 8) & 0xff);
 
-    const bool ble_ready = ble_evt_ready();
+    const uint16_t ble_conn = s_evt_chr != nullptr ? authed_conn(/*bulk=*/false) : 0xFFFF;
+    const bool ble_ready = ble_conn != 0xFFFF;
     const bool ble_ok = ble_ready &&
-        notify_custom_retry(s_evt_chr, s_flush_frame, 4 + n);
+        notify_custom_retry(ble_conn, s_evt_chr, s_flush_frame, 4 + n);
     bool tap_ok = false;
     for (size_t i = 0; i < s_evt_tap_count; ++i) {
         const bool ready = s_evt_tap_ready[i] != nullptr && s_evt_tap_ready[i]();
@@ -348,6 +474,7 @@ bool deliver_flush_entry(uint32_t now, evtq::Via& via) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(evtq::kFlushPollMs));
         pace_link(millis());
         pace_advertising(millis());
+        drop_idle_unauthed(millis());
         {
             EvtqLock lock;
             if (lock.held()) (void)s_evtq.reap(millis());
@@ -404,20 +531,52 @@ size_t pack_info(uint8_t* buf, size_t cap) {
     return pos;
 }
 
-bool send_frame(NimBLECharacteristic* chr,
-                Opcode op, uint8_t seq,
-                const uint8_t* payload, size_t payload_len) {
-    if (!chr) return false;
-    uint8_t frame[4 + 240];
-    if (payload_len > sizeof(frame) - 4) return false;
+// One notification to one central, single attempt (as NimBLE's notify()).
+// ble_gattc_notify_custom consumes the mbuf on success and on error.
+bool notify_one(uint16_t conn, NimBLECharacteristic* chr,
+                const uint8_t* data, size_t len) {
+    os_mbuf* om = ble_hs_mbuf_from_flat(data, static_cast<uint16_t>(len));
+    if (om == nullptr) return false;
+    return ble_gattc_notify_custom(conn, chr->getHandle(), om) == 0;
+}
+
+size_t build_evt_frame(uint8_t* frame, size_t cap, Opcode op, uint8_t seq,
+                       const uint8_t* payload, size_t payload_len) {
+    if (payload_len > cap - 4) return 0;
     frame[0] = static_cast<uint8_t>(op);
     frame[1] = seq;
     frame[2] = payload_len & 0xff;
     frame[3] = (payload_len >> 8) & 0xff;
-    std::memcpy(frame + 4, payload, payload_len);
+    if (payload_len > 0) std::memcpy(frame + 4, payload, payload_len);
+    return 4 + payload_len;
+}
+
+// An EVT to every authenticated central with notifications on.
+bool send_evt_authed(Opcode op, uint8_t seq,
+                     const uint8_t* payload, size_t payload_len) {
+    if (s_evt_chr == nullptr) return false;
+    uint16_t conns[kMaxConns];
+    const size_t n = authed_evt_conns(conns);
+    if (n == 0) return false;
+    uint8_t frame[4 + 240];
+    const size_t len = build_evt_frame(frame, sizeof(frame), op, seq, payload, payload_len);
+    if (len == 0) return false;
     SendLock lock;
-    chr->notify(frame, 4 + payload_len);
-    return true;
+    bool ok = false;
+    for (size_t i = 0; i < n; ++i) ok = notify_one(conns[i], s_evt_chr, frame, len) || ok;
+    return ok;
+}
+
+// An EVT to one central whatever its auth state: replies to its own AUTH_*
+// commands and UNAUTHED errors.
+bool send_evt_to(uint16_t conn, Opcode op, uint8_t seq,
+                 const uint8_t* payload, size_t payload_len) {
+    if (s_evt_chr == nullptr || conn == 0xFFFF) return false;
+    uint8_t frame[4 + 240];
+    const size_t len = build_evt_frame(frame, sizeof(frame), op, seq, payload, payload_len);
+    if (len == 0) return false;
+    SendLock lock;
+    return notify_one(conn, s_evt_chr, frame, len);
 }
 
 class ServerCb : public NimBLEServerCallbacks {
@@ -425,36 +584,47 @@ class ServerCb : public NimBLEServerCallbacks {
         s_connected_ms = millis();
         s_pace_mode    = link_pacing::Mode::Central;
         s_pace_report  = true;
+        if (desc != nullptr) {
+            add_conn(desc->conn_handle);
+            s_conn_handle = desc->conn_handle;
+        }
         s_connected = true;
-        if (desc != nullptr) s_conn_handle = desc->conn_handle;
         LL_LOG_I(kTag, "connected");
     }
-    void onDisconnect(NimBLEServer*) override {
-        s_connected = false;
-        s_conn_handle = 0xFFFF;
-        s_pace_mode = link_pacing::Mode::Central;
-        const size_t rewound = rewind_evtq();
-        LL_LOG_I(kTag, "disconnected (evtq rewound %u)",
+    void onDisconnect(NimBLEServer*, ble_gap_conn_desc* desc) override {
+        if (desc == nullptr) return;
+        bool was_authed = false;
+        uint16_t remaining = 0xFFFF;
+        remove_conn(desc->conn_handle, was_authed, remaining);
+        s_conn_handle = remaining;
+        s_connected   = remaining != 0xFFFF;
+        s_pace_mode   = link_pacing::Mode::Central;
+        // With two centrals allowed, only the one that had the log stream on
+        // clears it.
+        uint16_t expected = desc->conn_handle;
+        (void)s_log_conn.compare_exchange_strong(expected, log_gate::kNoConn);
+        // Queued events and an OTA session only ever ran on an authenticated
+        // link; a stranger dropping off changes neither.
+        size_t rewound = 0;
+        if (was_authed) {
+            rewound = rewind_evtq();
+            if (s_link_lost_handler) s_link_lost_handler();
+        }
+        LL_LOG_I(kTag, "disconnected (%s, evtq rewound %u)",
+                 was_authed ? "authed" : "unauthed",
                  static_cast<unsigned>(rewound));
-        if (s_link_lost_handler) s_link_lost_handler();
-        // Advertising was stopped on purpose (power off): stay dark.
-        if (!s_adv_wanted) return;
+        // Advertising was stopped on purpose (power off), or another central
+        // is still on: stay dark.
+        if (!s_adv_wanted || s_connected) return;
         // Fast advertising again so the phone finds the device quickly.
         set_adv_speed(false);
         s_adv_fast_until_ms = millis() + kFastAdvMs;
         NimBLEDevice::startAdvertising();
     }
-    // NimBLE calls this right after the overload above. With two centrals
-    // allowed, only the one that had the log stream on clears it.
-    void onDisconnect(NimBLEServer*, ble_gap_conn_desc* desc) override {
-        if (desc == nullptr) return;
-        uint16_t expected = desc->conn_handle;
-        (void)s_log_conn.compare_exchange_strong(expected, log_gate::kNoConn);
-    }
 };
 
 class CmdCb : public NimBLECharacteristicCallbacks {
-    void onWrite(NimBLECharacteristic* chr) override {
+    void onWrite(NimBLECharacteristic* chr, ble_gap_conn_desc* desc) override {
         const std::string v = chr->getValue();
         if (v.size() < 4) return;
         const uint8_t* p   = reinterpret_cast<const uint8_t*>(v.data());
@@ -464,6 +634,7 @@ class CmdCb : public NimBLECharacteristicCallbacks {
         if (v.size() < 4 + len) return;
 
         s_cmd_task = xTaskGetCurrentTaskHandle();
+        s_cmd_conn = desc != nullptr ? desc->conn_handle : 0xFFFF;
         bool handled = false;
         if (s_cmd_handler) handled = s_cmd_handler(op, seq, p + 4, len);
         if (!handled) {
@@ -471,17 +642,24 @@ class CmdCb : public NimBLECharacteristicCallbacks {
                 static_cast<uint8_t>(proto::TlvTag::ERR_CODE), 0x01,
                 static_cast<uint8_t>(proto::ErrorCode::BAD_ARG)
             };
-            send_frame(s_evt_chr, Opcode::ERROR, seq,
-                       err_payload, sizeof(err_payload));
+            (void)send_evt_to(s_cmd_conn, Opcode::ERROR, seq,
+                              err_payload, sizeof(err_payload));
         }
     }
 };
 
 class EvtCb : public NimBLECharacteristicCallbacks {
     // Runs on the NimBLE host task: only flag and wake, the flusher sends.
-    void onSubscribe(NimBLECharacteristic*, ble_gap_conn_desc*,
+    void onSubscribe(NimBLECharacteristic*, ble_gap_conn_desc* desc,
                      uint16_t sub_value) override {
-        if ((sub_value & 0x0001) != 0) {
+        if (desc == nullptr) return;
+        const bool on = (sub_value & 0x0001) != 0;
+        set_sub(desc->conn_handle, /*bulk=*/false, on);
+        // Queued events wait for client auth (set_conn_auth wakes the
+        // flusher then); only an authenticated central's subscription moves
+        // the queue.
+        if (!conn_is_authed(desc->conn_handle)) return;
+        if (on) {
             s_settle_until_ms = millis() + evtq::kFlushSettleMs;
             wake_flusher();
         } else if (sub_value == 0) {
@@ -491,7 +669,8 @@ class EvtCb : public NimBLECharacteristicCallbacks {
 };
 
 class OtaCb : public NimBLECharacteristicCallbacks {
-    void onWrite(NimBLECharacteristic* chr) override {
+    void onWrite(NimBLECharacteristic* chr, ble_gap_conn_desc* desc) override {
+        if (desc == nullptr || !conn_is_authed(desc->conn_handle)) return;
         mark_heavy_traffic();
         if (!s_ota_handler) return;
         const std::string v = chr->getValue();
@@ -500,7 +679,12 @@ class OtaCb : public NimBLECharacteristicCallbacks {
 };
 
 class BulkCb : public NimBLECharacteristicCallbacks {
-    void onWrite(NimBLECharacteristic* chr) override {
+    void onSubscribe(NimBLECharacteristic*, ble_gap_conn_desc* desc,
+                     uint16_t sub_value) override {
+        if (desc != nullptr) set_sub(desc->conn_handle, /*bulk=*/true, (sub_value & 0x0001) != 0);
+    }
+    void onWrite(NimBLECharacteristic* chr, ble_gap_conn_desc* desc) override {
+        if (desc == nullptr || !conn_is_authed(desc->conn_handle)) return;
         mark_heavy_traffic();
         if (!s_bulk_handler) return;
         const std::string v = chr->getValue();
@@ -613,8 +797,9 @@ void stop_advertising() {
 
 bool notify_evt(Opcode op, uint8_t seq,
                 const uint8_t* payload, size_t payload_len) {
-    const bool ok = send_frame(s_evt_chr, op, seq, payload, payload_len);
-    // Mirror to the other transports (remote relay, serial link).
+    const bool ok = send_evt_authed(op, seq, payload, payload_len);
+    // Mirror to the other transports (remote relay, serial link). Each one
+    // applies its own client auth gate.
     for (size_t i = 0; i < s_evt_tap_count; ++i) {
         s_evt_taps[i](op, seq, payload, payload_len);
     }
@@ -649,7 +834,12 @@ void start_evt_flusher() {
     if (s_flush_task != nullptr || s_evtq_mutex == nullptr) return;
     TaskHandle_t t = nullptr;
     // Below lora_rx (7) and wifi (2 on core 0, same priority: round robin).
-    xTaskCreatePinnedToCore(evt_flush_task, "evt_flush", 4096, nullptr, 2, &t, 0);
+    if (xTaskCreatePinnedToCore(evt_flush_task, "evt_flush", 4096, nullptr, 2, &t, 0) != pdPASS) {
+        // Without it queued events never go out and idle unauthenticated
+        // centrals are never dropped: say so in the log.
+        LL_LOG_E(kTag, "evt_flush task create failed");
+        return;
+    }
     s_flush_task = t;
     wake_flusher();  // events queued during boot
 }
@@ -725,11 +915,12 @@ void set_bulk_handler(BulkHandler h)    { s_bulk_handler = h; }
 bool notify_bulk(const uint8_t* data, size_t len) {
     if (data == nullptr || len == 0) return false;
     mark_heavy_traffic();
-    return notify_custom_retry(s_bulk_chr, data, len);
+    return notify_custom_retry(authed_conn(/*bulk=*/true), s_bulk_chr, data, len);
 }
 
 uint16_t peer_mtu() {
-    const uint16_t conn = s_conn_handle;
+    uint16_t conn = authed_conn(/*bulk=*/false);
+    if (conn == 0xFFFF) conn = s_conn_handle;
     if (s_server == nullptr || !s_connected || conn == 0xFFFF) return 23;
     const uint16_t mtu = s_server->getPeerMTU(conn);
     return mtu < 23 ? 23 : mtu;
@@ -740,6 +931,68 @@ void set_link_lost_handler(LinkLostHandler h) { s_link_lost_handler = h; }
 bool cmd_from_ble() {
     const TaskHandle_t t = s_cmd_task;
     return t != nullptr && xTaskGetCurrentTaskHandle() == t;
+}
+
+uint16_t cmd_conn() { return s_cmd_conn; }
+
+uint32_t conn_epoch(uint16_t conn) {
+    portENTER_CRITICAL(&s_conns_mux);
+    const ConnEntry* e = find_conn_locked(conn);
+    const uint32_t epoch = e != nullptr ? e->epoch : 0;
+    portEXIT_CRITICAL(&s_conns_mux);
+    return epoch;
+}
+
+int8_t conn_auth(uint16_t conn, uint32_t epoch) {
+    portENTER_CRITICAL(&s_conns_mux);
+    const ConnEntry* e = find_conn_locked(conn);
+    const int8_t slot = (e != nullptr && e->epoch == epoch) ? e->auth : -1;
+    portEXIT_CRITICAL(&s_conns_mux);
+    return slot;
+}
+
+bool set_conn_auth(uint16_t conn, uint32_t epoch, int8_t slot) {
+    bool ok = false;
+    bool subscribed = false;
+    portENTER_CRITICAL(&s_conns_mux);
+    ConnEntry* e = find_conn_locked(conn);
+    if (e != nullptr && e->epoch == epoch && epoch != 0) {
+        e->auth = slot;
+        subscribed = e->evt_sub;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    if (ok && slot >= 0 && subscribed) {
+        // Events queued while nobody (authenticated) listened go out now.
+        s_settle_until_ms = millis() + evtq::kFlushSettleMs;
+        wake_flusher();
+    }
+    return ok;
+}
+
+void revoke_auth_slot(int8_t slot) {
+    if (slot < 0) return;
+    uint16_t handles[kMaxConns];
+    size_t n = 0;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (ConnEntry& e : s_conns) {
+        if (e.handle != 0xFFFF && e.auth == slot) {
+            e.auth = -1;
+            handles[n++] = e.handle;
+        }
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    // Closing the link tells the client at once instead of leaving it to
+    // discover UNAUTHED on its next command.
+    for (size_t i = 0; i < n; ++i) {
+        if (s_server != nullptr) s_server->disconnect(handles[i]);
+    }
+}
+
+bool notify_evt_to(uint16_t conn, uint32_t epoch, Opcode op, uint8_t seq,
+                   const uint8_t* payload, size_t payload_len) {
+    if (conn_epoch(conn) != epoch || epoch == 0) return false;
+    return send_evt_to(conn, op, seq, payload, payload_len);
 }
 
 bool is_connected() { return s_connected; }
@@ -764,13 +1017,19 @@ LinkInfo link_info() {
 }
 
 void disconnect() {
-    const uint16_t conn = s_conn_handle;
-    if (s_server == nullptr || !s_connected || conn == 0xFFFF) return;
-    s_server->disconnect(conn);
+    if (s_server == nullptr) return;
+    uint16_t handles[kMaxConns];
+    size_t n = 0;
+    portENTER_CRITICAL(&s_conns_mux);
+    for (const ConnEntry& e : s_conns) {
+        if (e.handle != 0xFFFF) handles[n++] = e.handle;
+    }
+    portEXIT_CRITICAL(&s_conns_mux);
+    for (size_t i = 0; i < n; ++i) s_server->disconnect(handles[i]);
 }
 
 bool evt_subscribed() {
-    return s_evt_chr != nullptr && s_evt_chr->getSubscribedCount() > 0;
+    return s_evt_chr != nullptr && authed_conn(/*bulk=*/false) != 0xFFFF;
 }
 
 bool log_subscribed() {
@@ -783,7 +1042,7 @@ void write_logf(char level, const char* tag, const char* fmt, ...) {
     const uint16_t conn = s_log_conn.load(std::memory_order_relaxed);
     char* const buf = s_log_buf.load(std::memory_order_acquire);
     if (conn == log_gate::kNoConn || buf == nullptr ||
-        s_log_chr == nullptr || s_server == nullptr) {
+        s_log_chr == nullptr || s_server == nullptr || !conn_is_authed(conn)) {
         return;
     }
     const uint16_t mtu = s_server->getPeerMTU(conn);
